@@ -1,3 +1,4 @@
+import logging
 import os
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -17,6 +18,7 @@ from .serializers import (
 from .serializers import get_admin_user
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
 
 
 PROVIDER_PRESETS = {
@@ -239,6 +241,18 @@ class AdminUserDetailView(generics.RetrieveUpdateDestroyAPIView):
 
     def destroy(self, request, *args, **kwargs):
         target = self.get_object()
+        # Jerarquía: un admin de producto (is_staff sin is_superuser) nunca toca
+        # la cuenta del superusuario de instalación (createsuperuser), que el
+        # producto crea sin is_superuser y no debe poder escalar a alcanzar.
+        if target.is_superuser and not request.user.is_superuser:
+            logger.warning(
+                "Intento de %s de eliminar al superusuario %s denegado (actor no superuser).",
+                request.user.id, target.id,
+            )
+            return Response(
+                {"detail": "No puedes modificar la cuenta de un superusuario."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         if target.id == request.user.id:
             return Response(
                 {"detail": "No puedes eliminarte a ti mismo."},
@@ -253,6 +267,35 @@ class AdminUserDetailView(generics.RetrieveUpdateDestroyAPIView):
 
     def update(self, request, *args, **kwargs):
         target = self.get_object()
+        # Jerarquía (ver destroy): sin is_superuser no se toca —ni contraseña,
+        # ni email, ni rol— la cuenta de un superusuario.
+        if target.is_superuser and not request.user.is_superuser:
+            logger.warning(
+                "Intento de %s de modificar al superusuario %s denegado (actor no superuser).",
+                request.user.id, target.id,
+            )
+            return Response(
+                {"detail": "No puedes modificar la cuenta de un superusuario."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        # Ningún cambio de contraseña por esta ruta sin probar quién actúa
+        # (mismo criterio que ChangePasswordView): sesión robada o staff con
+        # la sesión abierta no basta para fijar la credencial de otro usuario.
+        # Solo el superusuario —equivalente al admin de Django— puede hacerlo
+        # sin current_password; crea/recupera cuentas como el dueño.
+        new_password = request.data.get("password")
+        if new_password and not request.user.is_superuser:
+            current = request.data.get("current_password")
+            if not current:
+                return Response(
+                    {"current_password": ["Este campo es requerido."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not request.user.check_password(current):
+                return Response(
+                    {"current_password": ["Contraseña actual incorrecta."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         if (
             target.is_staff
             and request.data.get("is_admin") is False
@@ -262,7 +305,13 @@ class AdminUserDetailView(generics.RetrieveUpdateDestroyAPIView):
                 {"detail": "No puedes quitar el rol admin al último admin."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        return super().update(request, *args, **kwargs)
+        response = super().update(request, *args, **kwargs)
+        if new_password and response.status_code < 400:
+            logger.warning(
+                "Contraseña de usuario %s cambiada por el usuario %s vía /api/auth/users/.",
+                target.id, request.user.id,
+            )
+        return response
 
 
 # --- Admin-only: API keys (subscriber creation + full campaign management) ---

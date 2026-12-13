@@ -167,14 +167,18 @@ class UserSerializer(serializers.ModelSerializer):
 class AdminUserSerializer(serializers.ModelSerializer):
     """Serializer for the user-management page (admin-only)."""
     password = serializers.CharField(write_only=True, required=False, min_length=8, allow_blank=True)
+    # Proof of the ACTOR's identity, verified in AdminUserDetailView before any
+    # password write. Never persisted nor assigned to the target user.
+    current_password = serializers.CharField(write_only=True, required=False, allow_blank=True)
     is_admin = serializers.BooleanField(source="is_staff", required=False)
 
     class Meta:
         model = User
-        fields = ("id", "email", "username", "company", "is_admin", "date_joined", "password")
+        fields = ("id", "email", "username", "company", "is_admin", "date_joined", "password", "current_password")
         read_only_fields = ("id", "date_joined")
 
     def create(self, validated_data):
+        validated_data.pop("current_password", None)
         pw = validated_data.pop("password", None) or "changeme123"
         is_staff = validated_data.pop("is_staff", False)
         user = User.objects.create_user(password=pw, **validated_data)
@@ -184,6 +188,7 @@ class AdminUserSerializer(serializers.ModelSerializer):
         return user
 
     def update(self, instance, validated_data):
+        validated_data.pop("current_password", None)
         pw = validated_data.pop("password", None)
         for k, v in validated_data.items():
             setattr(instance, k, v)

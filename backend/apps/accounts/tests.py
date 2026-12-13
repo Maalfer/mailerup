@@ -49,3 +49,123 @@ class SmtpOnlyTests(TestCase):
         # Las credenciales pueden venir del .env (si existe) o de la BD; en ambos
         # casos el remitente debe ser SMTP, nunca una API.
         self.assertIsInstance(sender, SMTPSender)
+
+
+class AdminUserHierarchyTests(TestCase):
+    """Regresión: un admin de producto (is_staff, sin is_superuser) no puede
+    tomar la cuenta del superusuario de instalación ni fijar contraseñas sin
+    probar la suya. Ver informe CWE-620/CWE-269 (staff -> superuser)."""
+
+    ROOT_PW = "RootPass12345!"
+    STAFF_PW = "StaffPass12345!"
+    PLAIN_PW = "PlainPass12345!"
+
+    def setUp(self):
+        self.root = User.objects.create_superuser(
+            email="root@example.com", username="root", password=self.ROOT_PW)
+        self.staff = User.objects.create_user(
+            email="staff@example.com", username="staff", password=self.STAFF_PW, is_staff=True)
+        self.plain = User.objects.create_user(
+            email="plain@example.com", username="plain", password=self.PLAIN_PW)
+        self.assertTrue(self.root.is_superuser)
+        self.assertTrue(self.staff.is_staff)
+        self.assertFalse(self.staff.is_superuser)
+
+    def as_staff(self):
+        client = APIClient()
+        client.force_authenticate(self.staff)
+        return client
+
+    def as_root(self):
+        client = APIClient()
+        client.force_authenticate(self.root)
+        return client
+
+    # --- la cadena reportada, cerrada -------------------------------------
+    def test_staff_cannot_reset_superuser_password_without_current(self):
+        r = self.as_staff().patch(f"/api/auth/users/{self.root.id}/",
+                                  {"password": "PwnedPass12345!"}, format="json")
+        self.assertEqual(r.status_code, 403)
+        self.root.refresh_from_db()
+        self.assertTrue(self.root.check_password(self.ROOT_PW))
+
+    def test_staff_cannot_reset_superuser_password_even_with_own_current(self):
+        r = self.as_staff().patch(f"/api/auth/users/{self.root.id}/",
+                                  {"password": "PwnedPass12345!",
+                                   "current_password": self.STAFF_PW}, format="json")
+        self.assertEqual(r.status_code, 403)
+        self.root.refresh_from_db()
+        self.assertTrue(self.root.check_password(self.ROOT_PW))
+
+    def test_staff_cannot_modify_superuser_at_all(self):
+        r = self.as_staff().patch(f"/api/auth/users/{self.root.id}/",
+                                  {"email": "evil@example.com", "is_admin": False}, format="json")
+        self.assertEqual(r.status_code, 403)
+        self.root.refresh_from_db()
+        self.assertEqual(self.root.email, "root@example.com")
+        self.assertTrue(self.root.is_staff)
+
+    def test_staff_cannot_delete_superuser(self):
+        r = self.as_staff().delete(f"/api/auth/users/{self.root.id}/")
+        self.assertEqual(r.status_code, 403)
+        self.assertTrue(User.objects.filter(id=self.root.id).exists())
+
+    def test_staff_cannot_grant_superuser_via_product_api(self):
+        r = self.as_staff().patch(f"/api/auth/users/{self.plain.id}/",
+                                  {"is_superuser": True}, format="json")
+        self.assertEqual(r.status_code, 200)  # campo fuera del serializer: ignorado
+        self.plain.refresh_from_db()
+        self.assertFalse(self.plain.is_superuser)
+
+    # --- contraseña ajena/propia: exige la del actor ------------------------
+    def test_password_change_requires_actor_current_password(self):
+        client = self.as_staff()
+        r = client.patch(f"/api/auth/users/{self.plain.id}/",
+                         {"password": "NewPlainPass123!"}, format="json")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("current_password", r.json())
+
+        r = client.patch(f"/api/auth/users/{self.plain.id}/",
+                         {"password": "NewPlainPass123!", "current_password": "wrong"},
+                         format="json")
+        self.assertEqual(r.status_code, 400)
+
+        self.plain.refresh_from_db()
+        self.assertTrue(self.plain.check_password(self.PLAIN_PW))
+
+    def test_password_change_with_correct_actor_current_password(self):
+        r = self.as_staff().patch(f"/api/auth/users/{self.plain.id}/",
+                                  {"password": "NewPlainPass123!",
+                                   "current_password": self.STAFF_PW}, format="json")
+        self.assertEqual(r.status_code, 200)
+        self.plain.refresh_from_db()
+        self.assertTrue(self.plain.check_password("NewPlainPass123!"))
+
+    def test_staff_own_password_change_requires_current(self):
+        client = self.as_staff()
+        r = client.patch(f"/api/auth/users/{self.staff.id}/",
+                         {"password": "NewStaffPass123!"}, format="json")
+        self.assertEqual(r.status_code, 400)
+        r = client.patch(f"/api/auth/users/{self.staff.id}/",
+                         {"password": "NewStaffPass123!", "current_password": self.STAFF_PW},
+                         format="json")
+        self.assertEqual(r.status_code, 200)
+        self.staff.refresh_from_db()
+        self.assertTrue(self.staff.check_password("NewStaffPass123!"))
+
+    # --- flujos legítimos que no se rompen ----------------------------------
+    def test_superuser_can_reset_staff_password_without_current(self):
+        # Paridad con el admin de Django: el dueño (superuser) recupera cuentas.
+        r = self.as_root().patch(f"/api/auth/users/{self.staff.id}/",
+                                 {"password": "Recovered12345!"}, format="json")
+        self.assertEqual(r.status_code, 200)
+        self.staff.refresh_from_db()
+        self.assertTrue(self.staff.check_password("Recovered12345!"))
+
+    def test_staff_can_still_promote_and_edit_non_superusers(self):
+        r = self.as_staff().patch(f"/api/auth/users/{self.plain.id}/",
+                                  {"is_admin": True, "username": "plain2"}, format="json")
+        self.assertEqual(r.status_code, 200)
+        self.plain.refresh_from_db()
+        self.assertTrue(self.plain.is_staff)
+        self.assertEqual(self.plain.username, "plain2")
