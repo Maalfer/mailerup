@@ -22,7 +22,8 @@ SUBSCRIPTION_CONFIRM_SALT = "mailerup.subscription.confirm.v1"
 
 def make_subscription_token(email, form_id, first_name="", last_name="", attempt_id=""):
     return signing.dumps(
-        {"e": email, "f": str(form_id), "fn": first_name, "ln": last_name, "a": str(attempt_id or "")},
+        {"e": email, "f": str(form_id), "fn": first_name, "ln": last_name,
+         "a": str(attempt_id or ""), "iat": time.time()},
         salt=SUBSCRIPTION_CONFIRM_SALT,
         compress=True,
     )
@@ -358,10 +359,47 @@ class VerifySubscriptionView(APIView):
             email=email,
             defaults={"first_name": first_name, "last_name": last_name, "status": "active"},
         )
-        reactivated = (not created) and subscriber.status != "active"
-        if reactivated:
+        reactivated = False
+        if not created and subscriber.status != "active":
+            # Un enlace de confirmación solo reactiva si se emitió DESPUÉS del
+            # opt-out (formulario nuevo del interesado). Un token anterior a la
+            # baja/rebote es un enlace viejo en la bandeja —reapertura,
+            # prefetcher o escáner— y no debe deshacer la baja (CWE-840).
+            # Sin iat (tokens anteriores a este campo) se trata como antiguo.
+            opt_out_at = None
+            if subscriber.status == "unsubscribed":
+                opt_out_at = subscriber.unsubscribed_at
+            elif subscriber.status == "bounced":
+                from apps.analytics.models import EmailBounce
+                latest_bounce = (
+                    EmailBounce.objects
+                    .filter(subscriber=subscriber, bounce_type="hard")
+                    .order_by("-bounced_at")
+                    .first()
+                )
+                opt_out_at = latest_bounce.bounced_at if latest_bounce else None
+            try:
+                issued_at = float(data.get("iat") or 0)
+            except (TypeError, ValueError):
+                issued_at = 0.0
+            if opt_out_at is None or issued_at <= opt_out_at.timestamp():
+                if subscriber.status == "unsubscribed":
+                    title = "Ya estás dado de baja"
+                    body = '<div class="ico">&#x2705;</div><h1>Ya estás dado de baja</h1><p>Este enlace de confirmación se emitió antes de tu baja, por eso no hemos reactivado tu suscripción. Si quieres volver a suscribirte, rellena de nuevo el formulario de alta.</p>'
+                elif subscriber.status == "bounced":
+                    title = "Dirección desactivada"
+                    body = '<div class="ico">&#x2705;</div><h1>Dirección desactivada</h1><p>Este enlace de confirmación se emitió antes del último rebote de esta dirección, por eso no la hemos reactivado. Si quieres volver a suscribirte, rellena de nuevo el formulario de alta.</p>'
+                else:
+                    title = "Suscripción no reactivada"
+                    body = '<div class="ico">&#x2705;</div><h1>Suscripción no reactivada</h1><p>Este enlace de confirmación es demasiado antiguo para reactivar esta dirección. Rellena de nuevo el formulario de alta si quieres suscribirte.</p>'
+                return HttpResponse(FORM_PAGE.format(title=title, body=body))
+            reactivated = True
             subscriber.status = "active"
-            subscriber.save(update_fields=["status"])
+            update_fields = ["status"]
+            if subscriber.unsubscribed_at:
+                subscriber.unsubscribed_at = None
+                update_fields.append("unsubscribed_at")
+            subscriber.save(update_fields=update_fields)
 
         # Trazabilidad: fija el origen (first-touch) y cierra el intento de alta.
         try:
