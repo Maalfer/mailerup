@@ -59,16 +59,33 @@ def run_scoring_tick():
     if not touched_ids:
         return 0
 
-    subs = (
-        Subscriber.objects.filter(id__in=touched_ids)
-        .annotate(
-            opens_total=Count("emailopen", distinct=True) + Count("automationemailopen", distinct=True),
-            clicks_total=Count("emailclick", distinct=True) + Count("automationemailclick", distinct=True),
+    # Contar cada relación por separado. Cuatro Count(..., distinct=True) sobre
+    # cuatro relaciones multivaluadas en UN queryset obligan al motor a
+    # materializar el producto cartesiano de los joins (con A aperturas y C
+    # clics de un suscriptor recorre A x C filas para devolver dos enteros) —
+    # y el tamaño de esas relaciones lo controla cualquiera con un token de
+    # tracking válido, que se puede repetir sin límite (CWE-407). Un conteo
+    # por relación es lineal en el número de eventos y semánticamente idéntico:
+    # dentro de una sola relación no hay multiplicación que deduplicar.
+    def _counts_by_subscriber(model):
+        return dict(
+            model.objects.filter(subscriber_id__in=touched_ids)
+            .values("subscriber_id")
+            .annotate(n=Count("id"))
+            .values_list("subscriber_id", "n")
         )
-    )
+
+    opens_campaign = _counts_by_subscriber(EmailOpen)
+    opens_automation = _counts_by_subscriber(AutomationEmailOpen)
+    clicks_campaign = _counts_by_subscriber(EmailClick)
+    clicks_automation = _counts_by_subscriber(AutomationEmailClick)
+
+    subs = Subscriber.objects.filter(id__in=touched_ids)
     raised = 0
     for sub in subs:
-        target = _target_level(sub.opens_total, sub.clicks_total)
+        opens_total = opens_campaign.get(sub.id, 0) + opens_automation.get(sub.id, 0)
+        clicks_total = clicks_campaign.get(sub.id, 0) + clicks_automation.get(sub.id, 0)
+        target = _target_level(opens_total, clicks_total)
         if target > sub.awareness_level:
             sub.awareness_level = target
             sub.save(update_fields=["awareness_level"])
