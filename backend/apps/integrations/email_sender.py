@@ -8,6 +8,8 @@ class BaseEmailSender(ABC):
     @abstractmethod
     def send(self, to_email, to_name, from_name, from_email, subject, html,
              campaign_id=None, subscriber_id=None, list_unsubscribe_url=None) -> str:
+        """Envía el correo y devuelve el Message-ID RFC usado para poder
+        correlacionar un posterior DSN con este envío concreto."""
         pass
 
 
@@ -156,13 +158,18 @@ class SMTPSender(BaseEmailSender):
                 except Exception:
                     pass  # Best-effort cleanup — connection already gone
 
-        return f"smtp-{self.host}-{campaign_id or 'test'}-{subscriber_id or ''}"
+        # Devolvemos el Message-ID RFC real, no un id interno: el procesador
+        # de rebotes lo necesita para correlacionar el DSN entrante con ESTE
+        # envío concreto. Sin esa correlación, un NDR forjado con cualquier
+        # Final-Recipient podría silenciar a un suscriptor con historial.
+        return str(msg["Message-ID"])
 
 
 class NullSender(BaseEmailSender):
     """No envía nada, solo registra el ID. Para modo local sin proveedor."""
     def send(self, to_email, to_name, from_name, from_email, subject, html,
              campaign_id=None, subscriber_id=None, list_unsubscribe_url=None):
+        # Modo local: no hay envío real ni DSN que correlacionar.
         return f"local-{campaign_id or ''}-{subscriber_id or ''}"
 
 

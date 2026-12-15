@@ -6,10 +6,16 @@ vez de montar un cliente IMAP. Cada NDR es un DSN estándar (RFC 3464):
 multipart/report con una parte message/delivery-status que trae
 Final-Recipient/Action/Status por destinatario.
 
-No hay forma de saber a qué campaña pertenecía un rebote (el NDR solo trae el
-email) — se atribuye best-effort al CampaignSend más reciente de ese
-suscriptor. Un rebote dominio 5.x.x (hard) marca al suscriptor como
-'bounced' para dejar de enviarle; 4.x.x (soft) solo se registra.
+Un DSN es contenido entrante NO autenticado: `Final-Recipient` por sí solo no
+prueba nada (cualquiera puede redactar un NDR falso). Por eso solo se honra un
+rebote si el DSN incluye el Message-ID del mensaje original y ese Message-ID
+corresponde a un CampaignSend/AutomationSend real para la misma dirección. El
+Message-ID se persiste al enviar (SMTPSender.send lo devuelve). Sin esa
+correlación el NDR se descarta — fail closed — aunque la dirección tenga
+envíos previos.
+
+Un rebote dominio 5.x.x (hard) marca al suscriptor como 'bounced' para dejar
+de enviarle; 4.x.x (soft) solo se registra.
 """
 import email
 import logging
@@ -17,6 +23,7 @@ import os
 from email.policy import default as _default_policy
 
 from django.conf import settings
+from django.db.models import Q
 
 logger = logging.getLogger(__name__)
 
@@ -32,12 +39,96 @@ def _iter_maildir_files(maildir_path):
                 yield path
 
 
+def _clean_message_id(value):
+    """Normaliza un Message-ID para compararlo: sin <>, sin espacios, en
+    minúsculas (el dominio es case-insensitive y nuestro local-part es hex)."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if text.startswith("<") and text.endswith(">"):
+        text = text[1:-1].strip()
+    return text.lower()
+
+
+def _message_id_from_headers(message):
+    if message is None:
+        return ""
+    for name in ("Message-ID", "Message-Id"):
+        mid = _clean_message_id(message.get(name))
+        if mid:
+            return mid
+    return ""
+
+
+def _extract_original_message_id(msg):
+    """Extrae el Message-ID del mensaje original devuelto en el DSN.
+
+    Los MTA lo devuelven de varias formas: en la parte `message/rfc822`, en
+    `text/rfc822-headers`, o (algunos) como campo `Original-Message-ID` del
+    propio delivery-status. Se comprueban todas; si no aparece, no hay prueba
+    de correlación y el NDR debe descartarse."""
+    # Algunos relays lo copian como cabecera superior del DSN.
+    for name in ("Original-Message-ID", "Original-Message-Id"):
+        mid = _clean_message_id(msg.get(name))
+        if mid:
+            return mid
+
+    for part in msg.walk():
+        ctype = part.get_content_type()
+
+        if ctype == "message/delivery-status":
+            payload = part.get_payload()
+            blocks = payload if isinstance(payload, list) else [part]
+            for block in blocks:
+                for name in ("Original-Message-ID", "Original-Message-Id"):
+                    mid = _clean_message_id(block.get(name))
+                    if mid:
+                        return mid
+
+        elif ctype in ("message/rfc822", "message/global"):
+            # Con policy=default el payload de message/rfc822 es una lista
+            # cuyo primer elemento son las cabeceras del mensaje original.
+            # get_payload(decode=True) daría el cuerpo, no las cabeceras.
+            mid = _message_id_from_headers(part)
+            if mid:
+                return mid
+            payload = part.get_payload()
+            if isinstance(payload, list):
+                for embedded in payload:
+                    mid = _message_id_from_headers(embedded)
+                    if mid:
+                        return mid
+            else:
+                mid = _message_id_from_headers(payload)
+                if mid:
+                    return mid
+
+        elif ctype in ("text/rfc822-headers", "message/global-headers", "text/global-headers"):
+            payload = part.get_payload()
+            if isinstance(payload, list):
+                payload = "".join(str(p) for p in payload)
+            if isinstance(payload, bytes):
+                payload = payload.decode("utf-8", errors="replace")
+            if isinstance(payload, str):
+                try:
+                    embedded = email.message_from_string(payload, policy=_default_policy)
+                except Exception:
+                    logger.debug("No se pudo parsear headers devueltos en el DSN", exc_info=True)
+                    continue
+                mid = _message_id_from_headers(embedded)
+                if mid:
+                    return mid
+
+    return ""
+
+
 def _parse_dsn(raw_bytes):
-    """Extrae (email, action, status, motivo) del primer bloque per-recipient
-    de un DSN. Devuelve None si el mensaje no es un delivery-status report."""
+    """Extrae (email, action, status, motivo, message_id) del primer bloque
+    per-recipient de un DSN. Devuelve None si no es un delivery-status report."""
     msg = email.message_from_bytes(raw_bytes, policy=_default_policy)
     if not msg.is_multipart():
         return None
+    original_message_id = _extract_original_message_id(msg)
     for part in msg.walk():
         if part.get_content_type() != "message/delivery-status":
             continue
@@ -54,8 +145,22 @@ def _parse_dsn(raw_bytes):
                 final_recipient = final_recipient.split(";", 1)[1].strip()
             status = (block.get("Status") or "").strip()
             diag = (block.get("Diagnostic-Code") or "").strip()
-            return final_recipient.strip("<>").lower(), action, status, diag
+            return (
+                final_recipient.strip("<>").lower(),
+                action,
+                status,
+                diag,
+                original_message_id,
+            )
     return None
+
+
+def _matching_send_filter(message_id):
+    """Coincidencia tolerante con el Message-ID tal como lo guardamos
+    (con o sin corchetes) y sin depender de mayúsculas/minúsculas."""
+    return Q(provider_message_id__iexact=message_id) | Q(
+        provider_message_id__iexact=f"<{message_id}>"
+    )
 
 
 def process_bounce_mailbox():
@@ -80,9 +185,18 @@ def process_bounce_mailbox():
                 os.remove(path)  # no es un DSN reconocible
                 continue
 
-            addr, action, status, diag = parsed
+            addr, action, status, diag, original_message_id = parsed
             if action != "failed":
                 # "delayed"/"relayed"/"expanded": no es un rebote definitivo.
+                os.remove(path)
+                continue
+
+            message_id = _clean_message_id(original_message_id)
+            if not message_id:
+                # Final-Recipient es contenido de un correo que cualquiera
+                # puede falsificar. Sin Message-ID del mensaje original no
+                # podemos probar que el rebote corresponda a un envío real.
+                logger.info("DSN descartado: sin Message-ID correlacionable (%s)", path)
                 os.remove(path)
                 continue
 
@@ -94,32 +208,34 @@ def process_bounce_mailbox():
             bounce_type = "hard" if status.startswith("5") else "soft"
             reason = (diag or status or "")[:500]
 
-            # Un NDR = un envío real que rebotó, aunque la misma dirección
-            # exista como varios Subscriber duplicados (p.ej. en distintas
-            # listas). Se registra UN solo EmailBounce, atribuido al envío más
-            # reciente entre todos los duplicados — antes se creaba uno por
-            # duplicado y el mismo rebote se contaba N veces.
+            # El Message-ID es único por envío (lo genera SMTPSender con
+            # make_msgid al enviar). Exigir que corresponda a un envío real
+            # es lo que impide que un NDR falso cambie el estado del
+            # suscriptor: el atacante no conoce el Message-ID de un mensaje
+            # enviado a la víctima.
+            mid_filter = _matching_send_filter(message_id)
             last_send = (
-                CampaignSend.objects.filter(subscriber__in=subs)
+                CampaignSend.objects.filter(mid_filter, subscriber__in=subs)
                 .select_related("subscriber", "campaign")
                 .order_by("-sent_at").first()
             )
             last_automation_send = None
             if last_send is None:
                 last_automation_send = (
-                    AutomationSend.objects.filter(enrollment__subscriber__in=subs)
+                    AutomationSend.objects.filter(
+                        mid_filter, enrollment__subscriber__in=subs
+                    )
                     .select_related("enrollment__subscriber")
                     .order_by("-sent_at").first()
                 )
             if last_send is None and last_automation_send is None:
-                # `Final-Recipient` es contenido del correo entrante (un NDR no
-                # se autentica ni se correlaciona con nada por sí solo): sin un
-                # envío real conocido a esta dirección, no hay nada que
-                # confirme que el rebote es genuino. Sin este corte, cualquiera
-                # podría "silenciar" a un suscriptor mandando un NDR falso al
-                # buzón de rebotes con su email en Final-Recipient.
+                logger.info(
+                    "DSN descartado: Message-ID %s no corresponde a ningún envío (%s)",
+                    message_id, path,
+                )
                 os.remove(path)
                 continue
+
             target_subscriber = (
                 last_send.subscriber if last_send
                 else last_automation_send.enrollment.subscriber
@@ -131,6 +247,8 @@ def process_bounce_mailbox():
                 reason=reason,
             )
             if bounce_type == "hard":
+                # Un mismo email puede estar en varias listas: un rebote duro
+                # del mensaje correlacionado aplica a todas esas filas.
                 for sub in subs:
                     if sub.status == "active":
                         sub.status = "bounced"
