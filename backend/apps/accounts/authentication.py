@@ -44,6 +44,8 @@ class ApiKeyAuthentication(authentication.BaseAuthentication):
         key = ApiKey.objects.filter(hashed_key=hashed, is_active=True).select_related("user").first()
         if key is None:
             raise exceptions.AuthenticationFailed("API key inválida o revocada.")
+        if not key.user.is_active:
+            raise exceptions.AuthenticationFailed("API key inválida o revocada.")
 
         # update() avoids auto_now churn and races on the row.
         ApiKey.objects.filter(pk=key.pk).update(last_used_at=timezone.now())

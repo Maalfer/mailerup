@@ -2,7 +2,7 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 from rest_framework.test import APIClient
 
-from apps.accounts.models import PROVIDER_CHOICES
+from apps.accounts.models import ApiKey, PROVIDER_CHOICES
 from apps.accounts.views import PROVIDER_PRESETS
 from apps.integrations.email_sender import NullSender, SMTPSender, get_sender
 
@@ -169,3 +169,36 @@ class AdminUserHierarchyTests(TestCase):
         self.plain.refresh_from_db()
         self.assertTrue(self.plain.is_staff)
         self.assertEqual(self.plain.username, "plain2")
+
+
+class ApiKeyAuthenticationTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email="owner@example.com", username="owner", password="x", is_staff=True
+        )
+        self.client = APIClient()
+
+    def _make_key(self, user, name="test"):
+        key, raw = ApiKey.generate(user=user, name=name)
+        return key, raw
+
+    def test_api_key_rejected_when_owner_inactive(self):
+        _, raw = self._make_key(self.user)
+        # Baseline: active owner -> key works.
+        r = self.client.get("/api/campaigns/", HTTP_AUTHORIZATION=f"Bearer {raw}")
+        self.assertEqual(r.status_code, 200)
+
+        # Deactivate the owner account.
+        self.user.is_active = False
+        self.user.save(update_fields=["is_active"])
+
+        # Same identity as JWT: disabling the account must cut API key access too.
+        r = self.client.get("/api/campaigns/", HTTP_AUTHORIZATION=f"Bearer {raw}")
+        self.assertEqual(r.status_code, 401)
+
+    def test_revoked_api_key_still_rejected(self):
+        key, raw = self._make_key(self.user)
+        key.is_active = False
+        key.save(update_fields=["is_active"])
+        r = self.client.get("/api/campaigns/", HTTP_AUTHORIZATION=f"Bearer {raw}")
+        self.assertEqual(r.status_code, 401)
