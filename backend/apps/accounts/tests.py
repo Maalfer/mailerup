@@ -202,3 +202,52 @@ class ApiKeyAuthenticationTests(TestCase):
         key.save(update_fields=["is_active"])
         r = self.client.get("/api/campaigns/", HTTP_AUTHORIZATION=f"Bearer {raw}")
         self.assertEqual(r.status_code, 401)
+
+
+class EnvFileInjectionTests(TestCase):
+    def test_update_env_rejects_unicode_line_separators(self):
+        # splitlines() reconoce separadores Unicode que un filtro \n/\r no ve.
+        bad_values = [
+            "smtp.example.com\u2028SECRET_KEY=pwned",
+            "smtp.example.com\u2029SECRET_KEY=pwned",
+            "smtp.example.com\x0bSECRET_KEY=pwned",
+            "smtp.example.com\x0cSECRET_KEY=pwned",
+            "smtp.example.com\x1cSECRET_KEY=pwned",
+            "smtp.example.com\x1dSECRET_KEY=pwned",
+            "smtp.example.com\x1eSECRET_KEY=pwned",
+            "smtp.example.com\x85SECRET_KEY=pwned",
+            "smtp.example.com\nSECRET_KEY=pwned",
+            "smtp.example.com\rSECRET_KEY=pwned",
+            "ok\n",
+        ]
+        from apps.accounts.env_file import update_env
+        for val in bad_values:
+            with self.assertRaises(ValueError, msg=repr(val)):
+                update_env({"SMTP_HOST": val})
+
+    def test_update_env_accepts_normal_value_and_writes_file(self):
+        import tempfile, os
+        from pathlib import Path
+        from apps.accounts import env_file
+
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / ".env"
+            original = env_file.ENV_PATH
+            env_file.ENV_PATH = env_path
+            old = os.environ.get("SMTP_HOST")
+            try:
+                env_file.update_env({"SMTP_HOST": "smtp.example.com"})
+                content = env_path.read_text()
+                self.assertIn("SMTP_HOST='smtp.example.com'", content)
+                self.assertEqual(os.environ.get("SMTP_HOST"), "smtp.example.com")
+            finally:
+                env_file.ENV_PATH = original
+                if old is None:
+                    os.environ.pop("SMTP_HOST", None)
+                else:
+                    os.environ["SMTP_HOST"] = old
+
+    def test_update_env_rejects_single_quote(self):
+        from apps.accounts.env_file import update_env
+        with self.assertRaises(ValueError):
+            update_env({"SMTP_PASSWORD": "pa'ss"})

@@ -61,6 +61,41 @@ def _to_str(value):
     return "" if value is None else str(value)
 
 
+_LINE_SEPARATORS = ("\r", "\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+
+
+def _validate_env_value(key, raw):
+    """Rechaza valores que romperían la integridad del .env.
+
+    El fichero se relee con ``str.splitlines()`` (aquí y en django-environ),
+    que reconoce separadores Unicode más allá de \\n/\\r (p. ej. U+2028). Si un
+    valor los contiene, una sola línea física se interpreta como varias al
+    releer y permitiría inyectar/sobrescribir variables arbitrarias
+    (SECRET_KEY, DATABASE_URL...). También rechazamos la comilla simple porque
+    el escritor usa comillas simples sin escape.
+    """
+    if not isinstance(raw, str):
+        raise ValueError(f"Valor inválido para {key}: debe ser texto.")
+    if any(sep in raw for sep in _LINE_SEPARATORS):
+        raise ValueError(
+            f"Valor inválido para {key}: no puede contener saltos de línea."
+        )
+    # Defensa en profundidad: splitlines() es la referencia real del parser.
+    parts = raw.splitlines()
+    if len(parts) > 1 or (len(parts) == 1 and parts[0] != raw) or (len(parts) == 0 and raw != ""):
+        raise ValueError(
+            f"Valor inválido para {key}: no puede contener saltos de línea."
+        )
+    if "'" in raw:
+        raise ValueError(
+            f"Valor inválido para {key}: no puede contener comillas simples."
+        )
+    if "\x00" in raw:
+        raise ValueError(
+            f"Valor inválido para {key}: contiene caracteres no permitidos."
+        )
+
+
 def update_env(mapping):
     """Insert/replace the given keys in ``.env`` and in ``os.environ``.
 
@@ -69,9 +104,10 @@ def update_env(mapping):
     comments in the file are left untouched.
 
     Por seguridad, solo se aceptan claves de ``_WRITABLE_KEYS`` y valores sin
-    saltos de línea: un ``\\n`` en el valor permitiría escribir una segunda línea
-    en el ``.env`` y, al releerlo, inyectar/sobrescribir variables arbitrarias
-    (p. ej. ``SECRET_KEY``). Es una frontera de integridad de la configuración.
+    separadores de línea: cualquier separador reconocido por ``splitlines()``
+    permitiría escribir una segunda entrada en el ``.env`` y, al releerlo,
+    inyectar/sobrescribir variables arbitrarias (p. ej. ``SECRET_KEY``). Es una
+    frontera de integridad de la configuración.
     """
     lines = []
     if ENV_PATH.exists():
@@ -87,10 +123,7 @@ def update_env(mapping):
         if not _VALID_KEY_RE.match(key) or key not in _WRITABLE_KEYS:
             raise ValueError(f"Clave de entorno no permitida: {key!r}")
         raw = _to_str(value)
-        if "\n" in raw or "\r" in raw:
-            raise ValueError(
-                f"Valor inválido para {key}: no puede contener saltos de línea."
-            )
+        _validate_env_value(key, raw)
         os.environ[key] = raw
         file_line = f"{key}='{raw}'"
         if key in positions:
