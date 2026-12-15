@@ -2,10 +2,11 @@ import os
 import tempfile
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase, override_settings
+from django.test import Client, TestCase, override_settings
 
 from apps.analytics.bounce_processing import process_bounce_mailbox
-from apps.analytics.models import EmailBounce
+from apps.analytics.models import EmailBounce, EmailUnsubscribe
+from apps.analytics.views import make_unsubscribe_token
 from apps.automations.models import (
     Automation, AutomationEnrollment, AutomationSend, AutomationStep,
 )
@@ -155,3 +156,92 @@ class BounceCorrelationTests(TestCase):
         self.assertEqual(self.victim_b.status, "bounced")
         bounce = EmailBounce.objects.get()
         self.assertIsNone(bounce.campaign)
+
+
+class GlobalUnsubscribeTests(TestCase):
+    """La baja (enlace / one-click) debe ser global por email: una misma
+    dirección puede existir en varias listas y el opt-out debe aplicarse a
+    todas, no solo a la fila del token (CWE-840)."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email="owner@example.com", username="owner", password="x", is_staff=True
+        )
+        self.list_a = SubscriberList.objects.create(user=self.user, name="A")
+        self.list_b = SubscriberList.objects.create(user=self.user, name="B")
+        self.other_list = SubscriberList.objects.create(user=self.user, name="C")
+        self.victim_a = Subscriber.objects.create(list=self.list_a, email="victim@example.com")
+        self.victim_b = Subscriber.objects.create(list=self.list_b, email="victim@example.com")
+        self.control = Subscriber.objects.create(list=self.list_a, email="control@example.com")
+        self.client = Client()
+
+    def test_unsubscribe_link_marks_all_rows_for_same_email(self):
+        token = make_unsubscribe_token(self.victim_a.id)
+        r = self.client.get(f"/u/{token}/")
+        self.assertEqual(r.status_code, 200)
+
+        self.victim_a.refresh_from_db()
+        self.victim_b.refresh_from_db()
+        self.control.refresh_from_db()
+        self.assertEqual(self.victim_a.status, "unsubscribed")
+        self.assertEqual(self.victim_b.status, "unsubscribed")
+        self.assertIsNotNone(self.victim_a.unsubscribed_at)
+        self.assertIsNotNone(self.victim_b.unsubscribed_at)
+        self.assertEqual(self.control.status, "active")
+
+    def test_one_click_post_marks_all_rows_for_same_email(self):
+        token = make_unsubscribe_token(self.victim_b.id)
+        r = self.client.post(f"/u/{token}/", data="List-Unsubscribe=One-Click",
+                             content_type="application/x-www-form-urlencoded")
+        self.assertEqual(r.status_code, 200)
+
+        self.victim_a.refresh_from_db()
+        self.victim_b.refresh_from_db()
+        self.assertEqual(self.victim_a.status, "unsubscribed")
+        self.assertEqual(self.victim_b.status, "unsubscribed")
+
+    def test_unsubscribe_cancels_automations_for_all_rows(self):
+        automation = Automation.objects.create(user=self.user, name="Seq", is_active=True)
+        step = AutomationStep.objects.create(
+            automation=automation, order=1, subject="s", html_content="<p>h</p>",
+            delay_amount=0, delay_unit="minutes",
+        )
+        e_a = AutomationEnrollment.objects.create(automation=automation, subscriber=self.victim_a)
+        e_b = AutomationEnrollment.objects.create(automation=automation, subscriber=self.victim_b)
+        e_ctrl = AutomationEnrollment.objects.create(automation=automation, subscriber=self.control)
+
+        token = make_unsubscribe_token(self.victim_a.id)
+        self.client.get(f"/u/{token}/")
+
+        e_a.refresh_from_db()
+        e_b.refresh_from_db()
+        e_ctrl.refresh_from_db()
+        self.assertEqual(e_a.status, "cancelled")
+        self.assertEqual(e_b.status, "cancelled")
+        self.assertEqual(e_ctrl.status, "active")
+
+    def test_unsubscribe_creates_single_record_for_clicked_campaign(self):
+        campaign = Campaign.objects.create(
+            user=self.user, name="C", subject="S", html_content="<p>x</p>",
+        )
+        token = make_unsubscribe_token(self.victim_a.id, campaign.id)
+        self.client.get(f"/u/{token}/")
+        self.assertEqual(EmailUnsubscribe.objects.filter(campaign=campaign).count(), 1)
+
+    def test_send_to_all_excludes_globally_unsubscribed_email(self):
+        # Defensa en profundidad: aunque existiera una fila activa residual, no
+        # debe seleccionarse si el email está dado de baja en otra lista.
+        self.victim_a.status = "unsubscribed"
+        self.victim_a.unsubscribed_at = self.victim_a.subscribed_at
+        self.victim_a.save(update_fields=["status", "unsubscribed_at"])
+        # victim_b queda "active" simulando inconsistencia legacy
+
+        campaign = Campaign.objects.create(
+            user=self.user, name="All", subject="S", html_content="<p>x</p>",
+            send_to_all=True, status="sending",
+        )
+        from apps.campaigns.tasks import _pending_subscribers
+        pending = list(_pending_subscribers(campaign))
+        emails = [s.email for s in pending]
+        self.assertNotIn("victim@example.com", emails)
+        self.assertIn("control@example.com", emails)
