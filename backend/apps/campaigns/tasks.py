@@ -221,6 +221,7 @@ def process_sending_campaigns(budget):
             _finalize(campaign)
             continue
         sender = get_sender(campaign.user)
+        skipped = 0
         for subscriber in batch:
             if remaining <= 0:
                 break
@@ -233,12 +234,21 @@ def process_sending_campaigns(budget):
             # reputación.
             allowed, throttle_reason, _in_probe = throttle.admission(subscriber.email)
             if not allowed:
-                log.info("Throttle activo, envío omitido a %s (%s)", subscriber.email, throttle_reason)
-                remaining -= 1
+                # IMPORTANTE: el omitido NO consume el presupuesto compartido
+                # del tick. Antes sí lo hacía y una campaña con muchos
+                # destinatarios de un proveedor cortado agotaba el presupuesto
+                # entero saltándolos, dejando sin envío al resto de campañas
+                # (head-of-line blocking) hasta que expirara el cooldown.
+                skipped += 1
                 continue
             if _deliver(campaign, sender, subscriber):
                 sent_count += 1
             remaining -= 1
+        if skipped:
+            log.info(
+                "Campaña %s: %s destinatario(s) omitidos por throttle (pendientes, sin consumir presupuesto)",
+                campaign.id, skipped,
+            )
         # If we drained this campaign within budget, finalise it right away so
         # its status flips to "sent" without waiting for the next tick.
         if remaining > 0 and not _pending_subscribers(campaign).exists():

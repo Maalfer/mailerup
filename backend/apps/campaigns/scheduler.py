@@ -86,8 +86,13 @@ def _tick():
     _promote_due_scheduled()
 
     rate = _get_rate_per_hour()
-    # Acumula los correos que tocan en este tick según la tasa/hora.
-    _allowance += rate * TICK_SECONDS / 3600.0
+    # Acumula los correos que tocan en este tick según la tasa/hora, con
+    # TECHO de una hora de tasa. Antes el acumulado crecía sin límite mientras
+    # no hubiera campañas activas (noches, cooldowns de throttle) y el primer
+    # tick activo descargaba toda la reserva de golpe: ráfaga de miles de
+    # submissions SMTP que hincha la cola de Postfix y hunde la reputación
+    # (mismo patrón que alimentó el incidente del 451 4.7.650).
+    _allowance = min(_allowance + rate * TICK_SECONDS / 3600.0, float(rate))
     budget = int(_allowance)
     if budget <= 0:
         return

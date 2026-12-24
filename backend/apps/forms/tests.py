@@ -17,7 +17,8 @@ User = get_user_model()
 class VerifySubscriptionReactivationTests(TestCase):
     """Un token de confirmación anterior a la baja/rebote no reactiva al
     suscriptor (reapertura del enlace viejo en la bandeja); uno emitido tras
-    un alta nueva en el formulario sí (CWE-840)."""
+    un alta nueva en el formulario sí —pero SOLO vía el POST explícito del
+    titular (el GET muestra la página intermedia, CWE-840)."""
 
     EMAIL = "person@example.com"
 
@@ -53,11 +54,22 @@ class VerifySubscriptionReactivationTests(TestCase):
         self.assertEqual(sub.status, "unsubscribed")
         self.assertEqual(sub.unsubscribed_at, unsub_at)
 
-    def test_fresh_token_after_unsubscribe_reactivates_and_clears_timestamp(self):
+    def test_fresh_token_after_unsubscribe_get_shows_page_post_reactivates(self):
+        """Contrato CWE-840: el GET del enlace fresco NO reactiva (muestra la
+        página intermedia sin tocar el estado); el POST explícito del titular
+        es la única vía que deshace la baja y limpia unsubscribed_at."""
         _, sub = self._confirm_and_unsubscribe()
         time.sleep(0.02)
         fresh = make_subscription_token(self.EMAIL, self.form.id)
-        self.assertEqual(self._confirm(fresh).status_code, 200)
+        url = f"/verify-subscription/{fresh}/"
+        r = self._confirm(fresh)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Reactivar mi suscripción", r.content.decode())
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, "unsubscribed")
+        self.assertIsNotNone(sub.unsubscribed_at)
+        r = self.client.post(url)
+        self.assertEqual(r.status_code, 200)
         sub.refresh_from_db()
         self.assertEqual(sub.status, "active")
         self.assertIsNone(sub.unsubscribed_at)
@@ -73,7 +85,9 @@ class VerifySubscriptionReactivationTests(TestCase):
         sub.refresh_from_db()
         self.assertEqual(sub.status, "bounced")
 
-    def test_fresh_token_after_hard_bounce_reactivates(self):
+    def test_fresh_token_after_hard_bounce_get_shows_page_post_reactivates(self):
+        """Igual que la baja: el GET muestra la página de reactivación sin
+        tocar el estado; el POST explícito del titular reactiva la dirección."""
         token = make_subscription_token(self.EMAIL, self.form.id)
         self._confirm(token)
         sub = Subscriber.objects.get(list=self.lst, email=self.EMAIL)
@@ -82,7 +96,14 @@ class VerifySubscriptionReactivationTests(TestCase):
         EmailBounce.objects.create(subscriber=sub, bounce_type="hard", reason="dead")
         time.sleep(0.02)
         fresh = make_subscription_token(self.EMAIL, self.form.id)
-        self._confirm(fresh)
+        url = f"/verify-subscription/{fresh}/"
+        r = self._confirm(fresh)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Reactivar mi suscripción", r.content.decode())
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, "bounced")
+        r = self.client.post(url)
+        self.assertEqual(r.status_code, 200)
         sub.refresh_from_db()
         self.assertEqual(sub.status, "active")
 
