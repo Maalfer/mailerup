@@ -184,6 +184,7 @@ def process_sending_campaigns(budget):
     """
     from .models import Campaign
     from apps.integrations.email_sender import get_sender
+    from apps.integrations import throttle
 
     if budget <= 0:
         return 0
@@ -201,6 +202,18 @@ def process_sending_campaigns(budget):
         for subscriber in batch:
             if remaining <= 0:
                 break
+            # Circuito de seguridad SMTP: si el proveedor de este destinatario
+            # nos está rate-limitando (p.ej. 451 4.7.650 de Microsoft), se
+            # OMITE el envío — no se crea CampaignSend, así el destinatario
+            # sigue pendiente y recibirá la campaña cuando el circuito se
+            # reabra (cooldown → sonda → abierto). Nada entra en la cola de
+            # Postfix y la IP no se castiga con reintentos que empeoran su
+            # reputación.
+            allowed, throttle_reason, _in_probe = throttle.admission(subscriber.email)
+            if not allowed:
+                log.info("Throttle activo, envío omitido a %s (%s)", subscriber.email, throttle_reason)
+                remaining -= 1
+                continue
             if _deliver(campaign, sender, subscriber):
                 sent_count += 1
             remaining -= 1

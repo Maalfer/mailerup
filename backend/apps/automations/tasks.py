@@ -64,6 +64,7 @@ def process_automation_queue():
     """
     import re
     from apps.integrations.email_sender import get_sender, smtp_config_from_env
+    from apps.integrations import throttle
     from apps.analytics.views import make_unsubscribe_token, make_auto_track_token
     from django.conf import settings
 
@@ -106,6 +107,18 @@ def process_automation_queue():
 
             # Enviar
             subscriber = enrollment.subscriber
+            # Circuito de seguridad SMTP: si el proveedor de este suscriptor
+            # nos está rate-limitando, posponemos la secuencia (break) sin
+            # crear AutomationSend ni avanzar last_step_sent — el paso se
+            # reintentará en la siguiente vuelta cuando el circuito se reabra
+            # (cooldown → sonda → abierto).
+            _allowed, _reason, _probe = throttle.admission(subscriber.email)
+            if not _allowed:
+                logger.info(
+                    "Throttle activo, paso %s pospuesto para %s (%s)",
+                    step.id, subscriber.email, _reason,
+                )
+                break
             user = automation.user
             sender = get_sender(user)
             smtp_cfg = smtp_config_from_env() or {}

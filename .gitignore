@@ -18,6 +18,7 @@ backend/db.sqlite3
 backend/db.sqlite3-journal
 backend/staticfiles/
 backend/media/
+backend/data/
 
 # --- Node / Vite ---
 frontend/node_modules/

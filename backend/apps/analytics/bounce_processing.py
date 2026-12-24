@@ -17,6 +17,9 @@ import os
 from email.policy import default as _default_policy
 
 from django.conf import settings
+from django.utils import timezone
+
+from apps.integrations import throttle
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +89,15 @@ def process_bounce_mailbox():
                 os.remove(path)
                 continue
 
+            # Circuito de seguridad SMTP: un NDR definitivo por rate-limit /
+            # reputación (p.ej. 451 4.7.650 de Microsoft) activa la ventana de
+            # enfriamiento para TODO el grupo de dominios de ese proveedor,
+            # aunque la dirección no exista como suscriptor. Así el scheduler
+            # deja de meter correos de ese proveedor en la cola mientras el
+            # problema siga abierto (ver apps/integrations/throttle.py).
+            if throttle.looks_like_rate_limit(status, diag):
+                throttle.trip(addr, status=status, diag=diag)
+
             subs = list(Subscriber.objects.filter(email__iexact=addr))
             if not subs:
                 os.remove(path)
@@ -135,6 +147,26 @@ def process_bounce_mailbox():
                     if sub.status == "active":
                         sub.status = "bounced"
                         sub.save(update_fields=["status"])
+            else:
+                # Reincidentes de rebote blando: buzones llenos/ausencias que
+                # rebota cada campaña durante meses también dañan la
+                # reputación del remitente y gastan envíos. 3 rebotes blandos
+                # en 30 días → dejar de enviarle (el usuario puede volver a
+                # darse de alta y reactivar el consentimiento).
+                cutoff = timezone.now() - timezone.timedelta(days=30)
+                for sub in subs:
+                    if sub.status != "active":
+                        continue
+                    soft_count = EmailBounce.objects.filter(
+                        subscriber=sub, bounce_type="soft", bounced_at__gte=cutoff,
+                    ).count()
+                    if soft_count >= 3:
+                        sub.status = "bounced"
+                        sub.save(update_fields=["status"])
+                        logger.info(
+                            "Suscriptor %s (%s) marcado 'bounced' por %s rebotes blandos en 30 días",
+                            sub.id, sub.email, soft_count,
+                        )
             os.remove(path)
             processed += 1
         except Exception:
