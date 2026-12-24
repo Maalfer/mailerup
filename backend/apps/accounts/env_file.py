@@ -49,7 +49,7 @@ def read_env_file():
 # variables sensibles del entorno (SECRET_KEY, DATABASE_URL, ALLOWED_HOSTS…).
 _WRITABLE_KEYS = {
     "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD",
-    "SMTP_USE_TLS", "SMTP_USE_SSL",
+    "SMTP_USE_TLS", "SMTP_USE_SSL", "SMTP_CA_FILE",
 }
 
 _VALID_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

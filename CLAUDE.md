@@ -110,6 +110,11 @@ newsletter, los suscriptores y las campañas — eso es intencionado. Las reglas
 7. **No inyectar en `.env`.** `apps/accounts/env_file.update_env()` solo acepta claves de una
    allowlist (`SMTP_*`) y rechaza valores con `\n`/`\r`. No ampliar la allowlist a claves sensibles
    (SECRET_KEY, DATABASE_URL…) ni quitar la validación anti-salto-de-línea.
+7b. **El TLS hacia el relay SMTP verifica el certificado (CWE-295).** `SMTPSender` conecta siempre
+   con `ssl.create_default_context()` (verifica cadena + nombre de host, en 465 implícito y en 587
+   STARTTLS). Para relays autoalojados con CA propia existe `SMTP_CA_FILE` en el `.env`. Nunca
+   reconectar sin contexto ni añadir un "modo sin verificación": un MITM en la ruta recibiría
+   AUTH PLAIN con la contraseña de envío.
 8. **Rate-limiting.** Login (`scope "login"`, 10/min) y alta pública (`scope "subscribe"`, 30/min)
    usan `ScopedRateThrottle`. El login del admin de Django (`/admin/login/`) pasa por el mismo
    scope `login` vía `throttled_admin_login` (es una vista Django pura y DRF no la limita; ver
