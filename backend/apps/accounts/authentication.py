@@ -1,6 +1,10 @@
+import logging
+
 from django.utils import timezone
 from rest_framework import authentication, exceptions
 from rest_framework_simplejwt.authentication import JWTAuthentication
+
+logger = logging.getLogger(__name__)
 
 
 class CookieJWTAuthentication(JWTAuthentication):
@@ -41,10 +45,27 @@ class ApiKeyAuthentication(authentication.BaseAuthentication):
             # Bytes no-UTF8 en la cabecera: 401, no un 500 sin controlar.
             raise exceptions.AuthenticationFailed("API key inválida.")
         hashed = hash_api_key(raw)
-        key = ApiKey.objects.filter(hashed_key=hashed, is_active=True).select_related("user").first()
+        key = (
+            ApiKey.objects.filter(hashed_key=hashed, is_active=True)
+            .select_related("user", "created_by")
+            .first()
+        )
         if key is None:
             raise exceptions.AuthenticationFailed("API key inválida o revocada.")
         if not key.user.is_active:
+            raise exceptions.AuthenticationFailed("API key inválida o revocada.")
+        # Offboarding completo (completa a e2e25e8): el dueño de los datos es
+        # SIEMPRE el admin compartido (get_admin_user()), que sigue activo
+        # aunque se dé de baja al administrador que creó la clave. La clave
+        # muere con su creador: borrado (CASCADE), desactivación o descenso a
+        # no-admin. Sin creador (claves anteriores al backfill que se hubieran
+        # colado) → rechazada: fail-closed.
+        creator = key.created_by
+        if creator is None or not creator.is_active or not creator.is_staff:
+            logger.warning(
+                "API key %s rechazada: su creador (id=%s) está de baja o sin rol admin.",
+                key.prefix, key.created_by_id,
+            )
             raise exceptions.AuthenticationFailed("API key inválida o revocada.")
 
         # update() avoids auto_now churn and races on the row.

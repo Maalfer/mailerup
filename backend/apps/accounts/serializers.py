@@ -238,7 +238,11 @@ class ApiKeySerializer(serializers.ModelSerializer):
     """Read serializer for API keys. NEVER exposes `hashed_key` nor the raw key
     (the raw value is only returned once, injected by the create view)."""
 
+    # Quién la creó (offboarding #5244): sin esto, dos claves «Landing page»
+    # solo se distinguen por prefijo y no se sabe a quién revocar.
+    created_by_email = serializers.EmailField(source="created_by.email", read_only=True, default="")
+
     class Meta:
         model = ApiKey
-        fields = ("id", "name", "prefix", "is_active", "created_at", "last_used_at")
+        fields = ("id", "name", "prefix", "is_active", "created_by_email", "created_at", "last_used_at")
         read_only_fields = fields

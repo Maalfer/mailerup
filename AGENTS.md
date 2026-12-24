@@ -66,7 +66,7 @@ Los 8 invariantes están en `CLAUDE.md`. En resumen:
 2. **Tokens públicos firmados** con `django.core.signing`. Nunca exponer UUIDs en URLs de email (`make_*_token`).
 3. **`from_email` alineado con `smtp_user`** (UI auto-sincroniza, `SMTPSender` lo fuerza a nivel envelope).
 4. **Provider/footer compartidos**: los configura el primer admin; no-admins heredan la config (no los secretos) vía `get_sender()`.
-5. **Roles**: `is_staff` = admin (`RequireAdmin` front + `IsAdminUser` back). No introducir un campo `role`.
+5. **Roles**: `is_staff` = admin (`RequireAdmin` front + `IsAdminUser` back). No introducir un campo `role`. Las API keys llevan `created_by`: el borrado/desactivación/descenso de su creador las revoca (offboarding completo de e2e25e8).
 6. **Datos sensibles fuera del repo**: `backend/.env`, `.env` raíz, `db.sqlite3` ignorados.
 
 ## Compatibilidad con `update.sh` (obligatorio)
