@@ -92,6 +92,10 @@ newsletter, los suscriptores y las campañas — eso es intencionado. Las reglas
    (`serve_resource`, sin firma — el control es que el nombre es un UUID4 no adivinable, no un
    token verificado; no subir ahí nada que no deba ser público conociendo su URL). **Cualquier
    vista nueva que liste o exponga datos debe heredar `IsAuthenticated` (no poner `AllowAny`).**
+   Además, la confirmación de alta (`/verify-subscription/`) solo deshace bajas/rebotes con el
+   POST explícito del titular (página intermedia con botón): el GET nunca muta el estado de un
+   suscriptor no activo ni borra `AutomationSend` — un fetch automático (prefetcher de cliente de
+   correo, detonación de URLs del gateway de correo) no puede reactivar un opt-out.
 3. **Solo el admin ve/edita las credenciales SMTP.** `smtp_password` es `write_only` en `UserSerializer` (nunca se devuelven
    en `GET /api/auth/me/`; la UI solo recibe flags `*_set`). Los campos `ADMIN_ONLY_FIELDS`
    (provider/SMTP/footer) solo los modifica un admin; un no-admin los hereda en lectura pero

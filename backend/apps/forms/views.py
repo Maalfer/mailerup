@@ -330,21 +330,83 @@ class SubscribeView(APIView):
 class VerifySubscriptionView(APIView):
     permission_classes = [AllowAny]
 
-    def get(self, request, token):
+    @staticmethod
+    def _opt_out_at(subscriber):
+        """Fecha del opt-out vigente (baja o último rebote duro), o None."""
+        if subscriber.status == "unsubscribed":
+            return subscriber.unsubscribed_at
+        if subscriber.status == "bounced":
+            from apps.analytics.models import EmailBounce
+            latest_bounce = (
+                EmailBounce.objects
+                .filter(subscriber=subscriber, bounce_type="hard")
+                .order_by("-bounced_at")
+                .first()
+            )
+            return latest_bounce.bounced_at if latest_bounce else None
+        return None
+
+    @staticmethod
+    def _stale_link_response(subscriber):
+        """Página para un enlace emitido ANTES del opt-out: no reactiva (CWE-840)."""
+        if subscriber.status == "unsubscribed":
+            title = "Ya estás dado de baja"
+            body = '<div class="ico">&#x2705;</div><h1>Ya estás dado de baja</h1><p>Este enlace de confirmación se emitió antes de tu baja, por eso no hemos reactivado tu suscripción. Si quieres volver a suscribirte, rellena de nuevo el formulario de alta.</p>'
+        elif subscriber.status == "bounced":
+            title = "Dirección desactivada"
+            body = '<div class="ico">&#x2705;</div><h1>Dirección desactivada</h1><p>Este enlace de confirmación se emitió antes del último rebote de esta dirección, por eso no la hemos reactivado. Si quieres volver a suscribirte, rellena de nuevo el formulario de alta.</p>'
+        else:
+            title = "Suscripción no reactivada"
+            body = '<div class="ico">&#x2705;</div><h1>Suscripción no reactivada</h1><p>Este enlace de confirmación es demasiado antiguo para reactivar esta dirección. Rellena de nuevo el formulario de alta si quieres suscribirte.</p>'
+        return HttpResponse(FORM_PAGE.format(title=title, body=body))
+
+    def _confirmation_inputs(self, token):
+        """Parsea el token y resuelve el formulario: (data, form_obj, error)."""
         try:
             data = parse_subscription_token(token)
         except signing.SignatureExpired:
             body = '<div class="ico">&#x23F0;</div><h1>Enlace caducado</h1><p>El enlace de confirmación ha caducado (48 h). Vuelve a rellenar el formulario para recibir uno nuevo.</p>'
-            return HttpResponse(FORM_PAGE.format(title="Enlace caducado", body=body), status=400)
+            return None, None, HttpResponse(FORM_PAGE.format(title="Enlace caducado", body=body), status=400)
         except signing.BadSignature:
             body = '<div class="ico">&#x26A0;&#xFE0F;</div><h1>Enlace inválido</h1><p>Este enlace no es válido.</p>'
-            return HttpResponse(FORM_PAGE.format(title="Enlace inválido", body=body), status=400)
+            return None, None, HttpResponse(FORM_PAGE.format(title="Enlace inválido", body=body), status=400)
 
         try:
             form_obj = SubscriptionForm.objects.get(pk=data["f"])
         except SubscriptionForm.DoesNotExist:
             body = '<div class="ico">&#x26A0;&#xFE0F;</div><h1>Formulario no encontrado</h1>'
-            return HttpResponse(FORM_PAGE.format(title="Error", body=body), status=404)
+            return None, None, HttpResponse(FORM_PAGE.format(title="Error", body=body), status=404)
+        return data, form_obj, None
+
+    @staticmethod
+    def _reactivation_page(email):
+        """Página intermedia para reactivar una baja/rebote: exige acción humana.
+
+        La baja se deshace solo con el POST explícito del titular (pulsar el
+        botón). El GET del enlace —que clientes de correo y gateways de
+        seguridad corporativos (detonación de URLs) lanzan sin ninguna acción
+        humana— renderiza esta página SIN tocar la base de datos: el re-alta
+        sigue siendo posible, pero nadie reactiva un opt-out con un fetch
+        automático (CWE-840). No lleva CSRF: la capacidad está en el token
+        firmado de la propia URL, que solo llega al titular.
+        """
+        safe_email = escape(email)
+        body = (
+            '<div class="ico">&#x1F4E9;</div>'
+            '<h1>Confirma tu suscripción</h1>'
+            f'<p>Vas a reactivar la suscripción de <span class="email">{safe_email}</span>.</p>'
+            '<form method="post" action="">'
+            '<button type="submit" style="background:#2563eb;color:#fff;border:0;border-radius:8px;'
+            'padding:12px 22px;font-size:15px;cursor:pointer;margin-top:0.75rem">Reactivar mi suscripción</button>'
+            '</form>'
+            '<p class="muted">Si no esperabas este correo, no hagas nada: tu baja se mantiene.</p>'
+        )
+        return HttpResponse(FORM_PAGE.format(title="Confirma tu suscripción", body=body))
+
+    def get(self, request, token):
+        data, form_obj, error = self._confirmation_inputs(token)
+        if error:
+            return error
 
         from apps.subscribers.views import _get_or_create_default_list
         from apps.subscribers.models import Subscriber
@@ -366,33 +428,50 @@ class VerifySubscriptionView(APIView):
             # baja/rebote es un enlace viejo en la bandeja —reapertura,
             # prefetcher o escáner— y no debe deshacer la baja (CWE-840).
             # Sin iat (tokens anteriores a este campo) se trata como antiguo.
-            opt_out_at = None
-            if subscriber.status == "unsubscribed":
-                opt_out_at = subscriber.unsubscribed_at
-            elif subscriber.status == "bounced":
-                from apps.analytics.models import EmailBounce
-                latest_bounce = (
-                    EmailBounce.objects
-                    .filter(subscriber=subscriber, bounce_type="hard")
-                    .order_by("-bounced_at")
-                    .first()
-                )
-                opt_out_at = latest_bounce.bounced_at if latest_bounce else None
+            opt_out_at = self._opt_out_at(subscriber)
             try:
                 issued_at = float(data.get("iat") or 0)
             except (TypeError, ValueError):
                 issued_at = 0.0
             if opt_out_at is None or issued_at <= opt_out_at.timestamp():
-                if subscriber.status == "unsubscribed":
-                    title = "Ya estás dado de baja"
-                    body = '<div class="ico">&#x2705;</div><h1>Ya estás dado de baja</h1><p>Este enlace de confirmación se emitió antes de tu baja, por eso no hemos reactivado tu suscripción. Si quieres volver a suscribirte, rellena de nuevo el formulario de alta.</p>'
-                elif subscriber.status == "bounced":
-                    title = "Dirección desactivada"
-                    body = '<div class="ico">&#x2705;</div><h1>Dirección desactivada</h1><p>Este enlace de confirmación se emitió antes del último rebote de esta dirección, por eso no la hemos reactivado. Si quieres volver a suscribirte, rellena de nuevo el formulario de alta.</p>'
-                else:
-                    title = "Suscripción no reactivada"
-                    body = '<div class="ico">&#x2705;</div><h1>Suscripción no reactivada</h1><p>Este enlace de confirmación es demasiado antiguo para reactivar esta dirección. Rellena de nuevo el formulario de alta si quieres suscribirte.</p>'
-                return HttpResponse(FORM_PAGE.format(title=title, body=body))
+                return self._stale_link_response(subscriber)
+            # La baja/rebote NO se deshace en un GET: clientes de correo y
+            # gateways de seguridad fetchan enlaces sin acción humana, y aquí
+            # el flip silencioso reactivaba el opt-out y borraba su marca de
+            # tiempo. El GET solo muestra la página intermedia; la
+            # reactivación exige el POST explícito del titular (ver post()).
+            return self._reactivation_page(subscriber.email)
+
+        # Alta nueva (o suscriptor ya activo que re-confirma): sin cambio de
+        # estado sensible, el GET directo confirma como siempre.
+        return self._finalize_confirmation(subscriber, form_obj, data, reactivated=False)
+
+    def post(self, request, token):
+        """Reactivación explícita del titular: la única vía que deshace una
+        baja/rebote. Reaplica el mismo control iat que el GET para que un
+        enlace anterior al opt-out no reactive tampoco por esta vía."""
+        data, form_obj, error = self._confirmation_inputs(token)
+        if error:
+            return error
+
+        from apps.subscribers.views import _get_or_create_default_list
+        from apps.subscribers.models import Subscriber
+
+        lst = form_obj.target_list or _get_or_create_default_list(form_obj.user)
+        subscriber, created = Subscriber.objects.get_or_create(
+            list=lst,
+            email=data["e"],
+            defaults={"first_name": data.get("fn", ""), "last_name": data.get("ln", ""), "status": "active"},
+        )
+        reactivated = False
+        if not created and subscriber.status != "active":
+            opt_out_at = self._opt_out_at(subscriber)
+            try:
+                issued_at = float(data.get("iat") or 0)
+            except (TypeError, ValueError):
+                issued_at = 0.0
+            if opt_out_at is None or issued_at <= opt_out_at.timestamp():
+                return self._stale_link_response(subscriber)
             reactivated = True
             subscriber.status = "active"
             update_fields = ["status"]
@@ -401,6 +480,11 @@ class VerifySubscriptionView(APIView):
                 update_fields.append("unsubscribed_at")
             subscriber.save(update_fields=update_fields)
 
+        return self._finalize_confirmation(subscriber, form_obj, data, reactivated=reactivated)
+
+    def _finalize_confirmation(self, subscriber, form_obj, data, reactivated):
+        """Cola común tras confirmar (GET de alta nueva o POST de reactivación):
+        trazabilidad de origen, disparo de automatizaciones y página final."""
         # Trazabilidad: fija el origen (first-touch) y cierra el intento de alta.
         try:
             from django.utils import timezone as _tz
@@ -422,7 +506,7 @@ class VerifySubscriptionView(APIView):
                 subscriber.source, subscriber.attribution_method = "web", "inferred"
                 subscriber.save(update_fields=["source", "attribution_method"])
         except Exception:
-            logger.exception("No se pudo guardar el origen del suscriptor %s", email)
+            logger.exception("No se pudo guardar el origen del suscriptor %s", subscriber.email)
 
         # Trigger automations if available (dynamic import to avoid circular imports)
         try:
@@ -434,7 +518,7 @@ class VerifySubscriptionView(APIView):
         # Escapar valores controlados por el usuario antes de interpolarlos en HTML
         # (success_message es editable por cualquier usuario autenticado → stored XSS).
         success_msg = escape(form_obj.success_message)
-        safe_email = escape(email)
+        safe_email = escape(subscriber.email)
         body = f'<div class="ico">&#x1F389;</div><h1>¡Suscripción confirmada!</h1><p>{success_msg}</p><p><span class="email">{safe_email}</span></p>'
 
         if form_obj.redirect_url:
