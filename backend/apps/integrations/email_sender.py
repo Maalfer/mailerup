@@ -1,7 +1,9 @@
 import logging
 import os
+import re
 import ssl
 from abc import ABC, abstractmethod
+from html.parser import HTMLParser
 
 logger = logging.getLogger(__name__)
 
@@ -15,26 +17,126 @@ class BaseEmailSender(ABC):
         pass
 
 
+_BLOCK_TAGS = frozenset(("p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr",
+                         "pre", "table", "blockquote"))
+_IGNORED_TAGS = frozenset(("script", "style", "head", "title", "noscript", "template"))
+
+
+class _HTMLToText(HTMLParser):
+    """Extracción de texto plano en tiempo LINEAL (html.parser con estados).
+
+    Sustituye a la versión regex: `<(script|style|head)…>.*?</\\1>` con N
+    aperturas sin cerrar era O(N²) dentro del motor `re`; con el GIL tomado y
+    el despliegue documentado de 1 worker, un cuerpo de campaña con 60.000
+    `<style>` sin cerrar congelaba la instancia entera minutos por envío
+    (ReDoS, CWE-1333/CWE-400). Mantiene el formato de salida anterior:
+    script/style/head fuera, preheader `display:none` fuera, enlaces como
+    «texto (url)» (sin # ni mailto:), <br> y cierres de bloque a saltos.
+    """
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.chunks = []
+        self.ignore_depth = 0   # dentro de script/style/head/title/...
+        self.div_drops = []     # pila: True = <div> preheader oculto (display:none)
+        self.link_depth = 0
+        self.link_href = None
+        self.link_text = []
+
+    def _suppressed(self):
+        return self.ignore_depth > 0 or any(self.div_drops)
+
+    def _flush_link(self):
+        href = self.link_href or ""
+        text = "".join(self.link_text).strip()
+        if text and href and not href.startswith(("#", "mailto:")):
+            self.chunks.append(f"{text} ({href})")
+        elif text:
+            self.chunks.append(text)
+        self.link_depth = 0
+        self.link_href = None
+        self.link_text = []
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in _IGNORED_TAGS:
+            self.ignore_depth += 1
+            return
+        if tag == "div":
+            # El <div> preheader oculto se suprime con su contenido; el
+            # bookkeeping de la pila va SIEMPRE (suprimido o no).
+            style = ""
+            for k, v in attrs:
+                if k == "style" and v:
+                    style = v.lower().replace(" ", "")
+                    break
+            self.div_drops.append("display:none" in style)
+            return
+        if tag == "a":
+            if self.link_depth == 0:
+                self.link_depth = 1
+                self.link_href = dict(attrs).get("href") or ""
+                self.link_text = []
+            else:  # <a> anidado: solo contabilidad, el flush es del primero
+                self.link_depth += 1
+            return
+        if tag in ("br", "hr"):
+            if not self._suppressed():
+                self.chunks.append("\n")
+            return
+        # El resto de aperturas no añaden nada: los saltos van en los cierres
+        # de bloque (igual que en la versión regex).
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in _IGNORED_TAGS:
+            self.ignore_depth = max(0, self.ignore_depth - 1)
+            return
+        if tag == "div":
+            if self.div_drops:
+                self.div_drops.pop()
+            return
+        if tag == "a":
+            if self.link_depth:
+                self.link_depth -= 1
+                if self.link_depth == 0:
+                    self._flush_link()
+            return
+        if tag in _BLOCK_TAGS and not self._suppressed():
+            self.chunks.append("\n\n")
+
+    def handle_data(self, data):
+        if self._suppressed():
+            return
+        if self.link_depth:
+            self.link_text.append(data)
+        else:
+            self.chunks.append(data)
+
+
 def html_to_text(html: str) -> str:
     """Versión text/plain legible del HTML (enlaces como «texto (url)»).
 
     Un multipart/alternative con un texto real (en vez de «tu cliente no soporta
     HTML») mejora la entregabilidad: los filtros de spam penalizan los correos
     cuya parte de texto está vacía o es un relleno.
+
+    Implementado con html.parser en tiempo lineal sobre el tamaño del cuerpo:
+    el HTML lo controla un usuario cualquiera (cuerpo de campaña compartida) y
+    corre en el único proceso que sirve la instancia.
     """
-    import re
-    from html import unescape
     if not html:
         return ""
-    t = re.sub(r"(?is)<(script|style|head)[^>]*>.*?</\1>", "", html)
-    t = re.sub(r"(?is)<div[^>]*display:\s*none[^>]*>.*?</div>", "", t)  # preheader oculto
-    t = re.sub(r'(?is)<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
-               lambda m: (f"{re.sub(r'<[^>]+>', '', m.group(2)).strip()} ({m.group(1)})"
-                          if not m.group(1).startswith(("#", "mailto:")) else re.sub(r'<[^>]+>', '', m.group(2))), t)
-    t = re.sub(r"(?i)<br\s*/?>", "\n", t)
-    t = re.sub(r"(?i)</(p|div|h[1-6]|li|tr|pre|table|blockquote)>", "\n\n", t)
-    t = re.sub(r"<[^>]+>", "", t)
-    t = unescape(t)
+    parser = _HTMLToText()
+    try:
+        parser.feed(html)
+        parser.close()
+        if parser.link_depth:  # <a> sin cerrar al final del cuerpo
+            parser._flush_link()
+    except Exception:
+        # HTML roto jamás debe romper un envío: devolvemos lo acumulado.
+        pass
+    t = "".join(parser.chunks)
     t = re.sub(r"[ \t]+\n", "\n", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip() + "\n"
