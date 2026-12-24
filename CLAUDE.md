@@ -80,7 +80,11 @@ cd backend && python manage.py runserver  # DJANGO_SETTINGS_MODULE=mailerup.sett
 MailerUp es un **inquilino compartido**: existe un usuario admin (`is_staff=True`) y los datos
 (suscriptores, campañas, formularios, automatizaciones) pertenecen a ese admin vía
 `get_admin_user()`. Todos los usuarios **autenticados** comparten lectura/escritura de la
-newsletter, los suscriptores y las campañas — eso es intencionado. Las reglas inviolables:
+newsletter, los suscriptores y las campañas — eso es intencionado. El alcance real de la
+compartición es **todo el panel salvo la gestión de usuarios** (así lo reflejan el menú y las
+rutas del frontend: solo `/users` va tras `RequireAdmin`; en el backend solo usuarios,
+API-keys y db-export son `IsAdminUser`). Las credenciales SMTP y los campos
+`ADMIN_ONLY_FIELDS` sí son admin-only. Las reglas inviolables:
 
 1. **Nadie se registra solo.** No hay endpoint público de alta. Las cuentas las crea únicamente
    un admin en `POST /api/auth/users/` (`IsAdminUser`) o `manage.py createsuperuser`. **Nunca**

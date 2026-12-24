@@ -45,7 +45,7 @@ rsync -az --delete frontend/dist/ usuario@vps:/var/www/mailerup/dist/
 | `integrations` | `SMTPSender`, `NullSender` (`get_sender`)                    |
 | `forms`        | Formularios de suscripción (label `subscription_forms`) + doble opt-in / verificación        |
 
-**Inquilino compartido**: los datos cuelgan del primer admin (`get_admin_user()`); los usuarios autenticados comparten suscriptores/campañas (intencionado).
+**Inquilino compartido**: los datos cuelgan del primer admin (`get_admin_user()`); los usuarios autenticados comparten suscriptores/campañas (intencionado). El alcance real de la compartición es **todo el panel salvo la gestión de usuarios**: un no-admin ve y opera suscriptores, campañas, analíticas, entregabilidad, formularios, automatizaciones, almacenamiento y ajustes (así lo muestran el menú `Layout.jsx` y las rutas; solo `/users` va tras `RequireAdmin`, y en el backend solo usuarios/API-keys/db-export son `IsAdminUser`). Las credenciales SMTP y los campos `ADMIN_ONLY_FIELDS` son la excepción: un no-admin los hereda en lectura vía `get_sender()` pero no puede escribirlos. Si algún día se decide restringir automatizaciones/recursos a admins, es una decisión de producto: declarar `permission_classes` explícitos en esos ViewSets y ocultar sus rutas en el frontend.
 
 ## Modelo de seguridad (PRIORIDAD MÁXIMA — no romper)
 
