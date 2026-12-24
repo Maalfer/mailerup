@@ -271,6 +271,18 @@ class SubscribeView(APIView):
                 body='<div class="ico">&#x26A0;&#xFE0F;</div><h1>Email inválido</h1><p>Por favor, introduce una dirección de correo válida.</p>'
             ), status=400)
 
+        # Lista de supresión (emails borrados por el operador, p. ej. solicitud
+        # de supresión RGPD): respuesta IDÉNTICA a la normal pero sin enviar
+        # correo ni registrar intento — el formulario no puede usarse para
+        # bombardear con opt-ins a una dirección suprimida ni para sondear su
+        # estado (el submitter no distingue esta página de la normal).
+        from apps.subscribers.models import DeletedSubscriber
+        if DeletedSubscriber.objects.filter(email=email).exists():
+            return HttpResponse(FORM_PAGE.format(
+                title="Revisa tu correo para recibir el recurso",
+                body='<div class="ico">&#x1F4E9;</div><h1>¡Ya casi está!</h1><p>Confirma tu correo desde el email que te hemos enviado y recibirás el recurso en tu bandeja en unos minutos.</p>'
+            ))
+
         # Check if already an active subscriber
         from apps.subscribers.views import _get_or_create_default_list
         from apps.subscribers.models import Subscriber
@@ -411,6 +423,16 @@ class VerifySubscriptionView(APIView):
         from apps.subscribers.views import _get_or_create_default_list
         from apps.subscribers.models import Subscriber
 
+        # Lista de supresión (DeletedSubscriber): si el operador borró esta
+        # dirección —p. ej. solicitud de supresión RGPD— sus tokens emitidos
+        # antes del borrado mueren con él. Sin este check, un enlace viejo
+        # (<48 h) reabierto recreaba la fila como active vía get_or_create
+        # (created=True se saltaba el guard iat de 9713ede, CWE-863).
+        from apps.subscribers.models import DeletedSubscriber
+        if DeletedSubscriber.objects.filter(email=data["e"]).exists():
+            body = '<div class="ico">&#x26A0;&#xFE0F;</div><h1>Este enlace ya no es válido</h1><p>La suscripción asociada a este enlace fue eliminada y no puede recuperarse desde aquí.</p>'
+            return HttpResponse(FORM_PAGE.format(title="Enlace no válido", body=body))
+
         email = data["e"]
         first_name = data.get("fn", "")
         last_name = data.get("ln", "")
@@ -456,6 +478,13 @@ class VerifySubscriptionView(APIView):
 
         from apps.subscribers.views import _get_or_create_default_list
         from apps.subscribers.models import Subscriber
+
+        # Mismo check de supresión que el GET (ver comentario allí): el POST
+        # tampoco puede recrear una dirección borrada por el operador.
+        from apps.subscribers.models import DeletedSubscriber
+        if DeletedSubscriber.objects.filter(email=data["e"]).exists():
+            body = '<div class="ico">&#x26A0;&#xFE0F;</div><h1>Este enlace ya no es válido</h1><p>La suscripción asociada a este enlace fue eliminada y no puede recuperarse desde aquí.</p>'
+            return HttpResponse(FORM_PAGE.format(title="Enlace no válido", body=body))
 
         lst = form_obj.target_list or _get_or_create_default_list(form_obj.user)
         subscriber, created = Subscriber.objects.get_or_create(

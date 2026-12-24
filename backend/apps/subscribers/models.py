@@ -73,6 +73,33 @@ class Subscriber(models.Model):
         return self.email
 
 
+class DeletedSubscriber(models.Model):
+    """Lista de supresión: emails de suscriptores borrados explícitamente.
+
+    Al eliminar un suscriptor (una fila o bulk) se registra su email aquí para
+    que los tokens de confirmación firmados emitidos antes del borrado no
+    puedan recrear la fila: un enlace viejo de doble opt-in (<48 h, firmado)
+    reabierto tras el borrado —p. ej. una solicitud de supresión RGPD—
+    recreaba el suscriptor como active con get_or_create (created=True se
+    salta por completo el guard iat de 9713ede, CWE-863). /subscribe tampoco
+    les envía correos: responde la página genérica sin crear nada, de modo que
+    el formulario no sirva para bombardear con opt-ins a alguien suprimido ni
+    para sondear su estado.
+
+    La supresión es global (por email, no por lista): la forma de quitarla es
+    borrar la fila de DeletedSubscriber desde el panel/shell del operador.
+    """
+    email = models.EmailField(unique=True)
+    deleted_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "suscriptor suprimido"
+        verbose_name_plural = "suscriptores suprimidos"
+
+    def __str__(self):
+        return self.email
+
+
 class ScoringCursor(models.Model):
     """Fila única: marca hasta qué momento se procesaron aperturas/clics para
     el scoring automático de awareness_level (apps/subscribers/scoring.py)."""

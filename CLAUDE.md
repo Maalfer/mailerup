@@ -95,7 +95,10 @@ newsletter, los suscriptores y las campañas — eso es intencionado. Las reglas
    Además, la confirmación de alta (`/verify-subscription/`) solo deshace bajas/rebotes con el
    POST explícito del titular (página intermedia con botón): el GET nunca muta el estado de un
    suscriptor no activo ni borra `AutomationSend` — un fetch automático (prefetcher de cliente de
-   correo, detonación de URLs del gateway de correo) no puede reactivar un opt-out.
+   correo, detonación de URLs del gateway de correo) no puede reactivar un opt-out. Al borrar
+   suscriptores (individual o bulk) se registra su email en `DeletedSubscriber` (lista de
+   supresión): los tokens firmados anteriores al borrado mueren con él y `/subscribe` no les
+   envía correos (misma página genérica, sin crear fila ni SignupAttempt).
 3. **Solo el admin ve/edita las credenciales SMTP.** `smtp_password` es `write_only` en `UserSerializer` (nunca se devuelven
    en `GET /api/auth/me/`; la UI solo recibe flags `*_set`). Los campos `ADMIN_ONLY_FIELDS`
    (provider/SMTP/footer) solo los modifica un admin; un no-admin los hereda en lectura pero

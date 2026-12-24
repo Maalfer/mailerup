@@ -14,7 +14,7 @@ from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 from apps.accounts.authentication import ApiKeyAuthentication
 from rest_framework.response import Response
-from .models import SubscriberList, Subscriber
+from .models import SubscriberList, Subscriber, DeletedSubscriber
 from .serializers import SubscriberSerializer, SubscriberListSerializer
 from apps.accounts.serializers import get_admin_user
 
@@ -303,6 +303,27 @@ def import_all(request):
     return Response({"imported": imported, "skipped": skipped})
 
 
+def _suppress_and_delete(queryset):
+    """Borra suscriptores y registra sus emails en la lista de supresión
+    (DeletedSubscriber): los tokens de confirmación firmados emitidos antes
+    del borrado mueren con él — si alguien reabre un enlace viejo de doble
+    opt-in (<48 h) tras una solicitud de supresión/borrado, la fila NO se
+    recrea como active (get_or_create con created=True se saltaba el guard
+    iat de 9713ede, CWE-863). El email se normaliza a minúsculas para casar
+    con el que viaja en los tokens del formulario."""
+    emails = [e.strip().lower() for e in queryset.values_list("email", flat=True)]
+    count, _ = queryset.delete()
+    if emails:
+        now = timezone.now()
+        DeletedSubscriber.objects.bulk_create(
+            [DeletedSubscriber(email=e, deleted_at=now) for e in emails],
+            update_conflicts=True,
+            update_fields=["deleted_at"],
+            unique_fields=["email"],
+        )
+    return count
+
+
 @api_view(["POST", "DELETE"])
 @permission_classes([IsAuthenticated])
 def subscriber_detail(request, pk):
@@ -311,7 +332,7 @@ def subscriber_detail(request, pk):
     except Subscriber.DoesNotExist:
         return Response({"detail": "no encontrado"}, status=404)
     if request.method == "DELETE":
-        sub.delete()
+        _suppress_and_delete(Subscriber.objects.filter(pk=sub.pk))
         return Response(status=204)
     for f in ("email", "first_name", "last_name"):
         if f in request.data:
@@ -540,9 +561,9 @@ def bulk_delete(request):
         return Response({"detail": "ids debe ser una lista no vacía"}, status=400)
     if len(ids) > 500:
         return Response({"detail": "Máximo 500 IDs por petición"}, status=400)
-    deleted_count, _ = Subscriber.objects.filter(
-        pk__in=ids, list__user=get_admin_user() or request.user
-    ).delete()
+    deleted_count = _suppress_and_delete(
+        Subscriber.objects.filter(pk__in=ids, list__user=get_admin_user() or request.user)
+    )
     return Response({"deleted": deleted_count})
 
 

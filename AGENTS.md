@@ -58,7 +58,7 @@ Los 8 invariantes están en `CLAUDE.md`. En resumen:
 5. **Aislamiento por propietario** en serializers (queryset acotado en `get_fields()`, evita IDOR/CWE-639).
 6. **Entrada pública siempre escapada** (`django.utils.html.escape`); color validado a hex.
 7. **No inyectar en `.env`** (allowlist `SMTP_*`, sin saltos de línea).
-8. **Rate-limiting** por `throttle_scope` (login 10/min, subscribe 30/min). El login del admin de Django (`/admin/login/`) pasa por el mismo scope `login` (`throttled_admin_login`); no añadas otra ruta de login sin el scope `login`. La reactivación de bajas/rebotes (`/verify-subscription/`) exige POST del titular (el GET solo muestra la página intermedia); no reintroducir cambios de estado en GET para suscriptores no activos.
+8. **Rate-limiting** por `throttle_scope` (login 10/min, subscribe 30/min). El login del admin de Django (`/admin/login/`) pasa por el mismo scope `login` (`throttled_admin_login`); no añadas otra ruta de login sin el scope `login`. La reactivación de bajas/rebotes (`/verify-subscription/`) exige POST del titular (el GET solo muestra la página intermedia); no reintroducir cambios de estado en GET para suscriptores no activos. Borrar suscriptores registra el email en `DeletedSubscriber` (supresión): sus tokens viejos mueren y `/subscribe` no les envía correos.
 
 ## Reglas que respetar
 
