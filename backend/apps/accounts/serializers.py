@@ -1,5 +1,7 @@
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 
 from .models import ApiKey
 
@@ -77,9 +79,18 @@ class UserSerializer(serializers.ModelSerializer):
 
     @staticmethod
     def _no_newlines(value, field):
-        # Estos valores acaban escritos en el .env: un salto de línea permitiría
-        # inyectar otra variable de entorno (ver apps.accounts.env_file.update_env).
-        if value and ("\n" in value or "\r" in value):
+        # Estos valores acaban escritos en el .env: cualquier separador de línea
+        # reconocido por splitlines() (incl. U+2028/U+2029, \x0b, \x0c...) haría
+        # que el parser del .env interpretase el valor como varias variables, lo
+        # que permitiría inyectar p. ej. SECRET_KEY (ver env_file.update_env).
+        if not value:
+            return value
+        if any(sep in value for sep in ("\r", "\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")):
+            raise serializers.ValidationError(
+                f"El campo {field} no puede contener saltos de línea."
+            )
+        parts = value.splitlines()
+        if len(parts) != 1 or parts[0] != value:
             raise serializers.ValidationError(
                 f"El campo {field} no puede contener saltos de línea."
             )
@@ -90,6 +101,9 @@ class UserSerializer(serializers.ModelSerializer):
 
     def validate_smtp_user(self, value):
         return self._no_newlines(value, "smtp_user")
+
+    def validate_smtp_password(self, value):
+        return self._no_newlines(value, "smtp_password")
 
     def get_smtp_password_set(self, obj):
         return bool(obj.smtp_password)
@@ -144,7 +158,7 @@ class UserSerializer(serializers.ModelSerializer):
             if env_updates:
                 try:
                     update_env(env_updates)
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
                     raise serializers.ValidationError(
                         {"detail": f"No se pudo escribir el archivo .env: {exc}"}
                     )
@@ -167,14 +181,35 @@ class UserSerializer(serializers.ModelSerializer):
 class AdminUserSerializer(serializers.ModelSerializer):
     """Serializer for the user-management page (admin-only)."""
     password = serializers.CharField(write_only=True, required=False, min_length=8, allow_blank=True)
+    # Proof of the ACTOR's identity, verified in AdminUserDetailView before any
+    # password write. Never persisted nor assigned to the target user.
+    current_password = serializers.CharField(write_only=True, required=False, allow_blank=True)
     is_admin = serializers.BooleanField(source="is_staff", required=False)
 
     class Meta:
         model = User
-        fields = ("id", "email", "username", "company", "is_admin", "date_joined", "password")
+        fields = ("id", "email", "username", "company", "is_admin", "date_joined", "password", "current_password")
         read_only_fields = ("id", "date_joined")
 
+    def validate(self, attrs):
+        pw = attrs.get("password")
+        if pw:
+            # Contraseñas triviales ("12345678") permitían crear/actualizar admins
+            # sin más política que min_length=8. validate_password añade los
+            # validadores estándar de Django (similitud con email/username,
+            # common passwords, todo-números). En update usa la instancia real
+            # para el validador de similitud; en create, un proxy con los attrs.
+            user = self.instance or User(
+                **{k: v for k, v in attrs.items() if k in ("email", "username", "company")}
+            )
+            try:
+                validate_password(pw, user=user)
+            except DjangoValidationError as e:
+                raise serializers.ValidationError({"password": list(e.messages)})
+        return attrs
+
     def create(self, validated_data):
+        validated_data.pop("current_password", None)
         pw = validated_data.pop("password", None) or "changeme123"
         is_staff = validated_data.pop("is_staff", False)
         user = User.objects.create_user(password=pw, **validated_data)
@@ -184,6 +219,7 @@ class AdminUserSerializer(serializers.ModelSerializer):
         return user
 
     def update(self, instance, validated_data):
+        validated_data.pop("current_password", None)
         pw = validated_data.pop("password", None)
         for k, v in validated_data.items():
             setattr(instance, k, v)

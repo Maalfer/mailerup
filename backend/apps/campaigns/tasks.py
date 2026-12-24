@@ -136,6 +136,13 @@ def _pending_subscribers(campaign):
         qs = Subscriber.objects.filter(list=campaign.subscriber_list, status="active")
     qs = _apply_segment_filters(qs, campaign)
     qs = qs.exclude(id__in=already).exclude(id__in=in_automation)
+    # Defensa en profundidad: la baja es global por email. Si existe cualquier
+    # fila dada de baja para esta dirección (en cualquier lista del usuario),
+    # no se envía aunque esta fila concreta siga activa (inconsistencia legacy).
+    globally_unsubscribed = Subscriber.objects.filter(
+        list__user=campaign.user, status="unsubscribed"
+    ).values("email")
+    qs = qs.exclude(email__in=globally_unsubscribed)
     if excluded:
         # Subscriber emails are normalised to lowercase on entry (add/import),
         # so a lowercase __in match is correct.

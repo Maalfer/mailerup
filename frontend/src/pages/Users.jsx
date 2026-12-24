@@ -138,6 +138,7 @@ function UserModal({ mode, user, isSelf, onClose, onSaved }) {
     company: user?.company || '',
     is_admin: !!user?.is_admin,
     password: '',
+    current_password: '',
   })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
@@ -152,7 +153,12 @@ function UserModal({ mode, user, isSelf, onClose, onSaved }) {
         company: form.company,
         is_admin: form.is_admin,
       }
-      if (form.password) payload.password = form.password
+      if (form.password) {
+        payload.password = form.password
+        // El backend exige probar la contraseña del actor para fijar otra
+        // contraseña (salvo superusuario). En creación no aplica.
+        if (!isCreate) payload.current_password = form.current_password
+      }
       if (isCreate) {
         await api.post('/auth/users/', payload)
       } else {
@@ -163,6 +169,7 @@ function UserModal({ mode, user, isSelf, onClose, onSaved }) {
       const d = err.response?.data
       setError(
         d?.detail
+        || d?.current_password?.[0]
         || d?.email?.[0]
         || d?.username?.[0]
         || (typeof d === 'object' ? JSON.stringify(d) : 'Error')
@@ -250,6 +257,22 @@ function UserModal({ mode, user, isSelf, onClose, onSaved }) {
                 placeholder={isCreate ? 'Mínimo 8 caracteres' : ''}
               />
             </div>
+            {!isCreate && form.password && (
+              <div>
+                <label htmlFor="user-current-password" className="label">
+                  Tu contraseña actual (para confirmar el cambio)
+                </label>
+                <input
+                  id="user-current-password"
+                  className="input"
+                  type="password"
+                  required
+                  value={form.current_password}
+                  onChange={(e) => setForm({ ...form, current_password: e.target.value })}
+                  autoComplete="current-password"
+                />
+              </div>
+            )}
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" checked={form.is_admin}
                 onChange={(e) => setForm({ ...form, is_admin: e.target.checked })} />

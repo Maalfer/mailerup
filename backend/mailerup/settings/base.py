@@ -112,16 +112,23 @@ REST_FRAMEWORK = {
         "api_subscribe_ip": "120/min",  # tope por IP (pre-auth) del endpoint por-key
         "purchase_webhook": "120/min",  # webhook externo de compra (secreto compartido)
     },
-    # Nº de proxies de confianza delante de Django (nginx). Sin esto, DRF usa
-    # tal cual el contenido de X-Forwarded-For como identificador del throttle
-    # (rest_framework.throttling.SimpleRateThrottle.get_ident): como nginx
-    # reenvía esa cabecera con $proxy_add_x_forwarded_for (que AÑADE la IP
-    # real al final en vez de sustituirla), un atacante podía anteponer un
-    # valor propio y cambiarlo en cada petición para generar una clave de
-    # throttle distinta y saltarse el límite de "login" (10/min). Con
-    # NUM_PROXIES=1, DRF ignora el prefijo controlado por el cliente y usa
-    # solo el último tramo de la cabecera, que es el que nginx añadió a
+    # Nº de proxies de confianza delante de Django para el identificador del
+    # throttle. DRF usa el tramo N-ésimo contando desde el final de
+    # X-Forwarded-For. Sin esto, DRF usa la cabecera tal cual: como nginx
+    # reenvía X-Forwarded-For con $proxy_add_x_forwarded_for (que AÑADE la IP
+    # de su conexión TCP al final en vez de sustituirla), un atacante podía
+    # anteponer un valor propio y cambiarlo en cada petición para generar una
+    # clave de throttle distinta y saltarse el límite de "login" (10/min).
+    # Con NUM_PROXIES=1 se usa solo el último tramo, el que nginx añadió a
     # partir de la conexión TCP real (no falsificable).
+    # Detrás de Cloudflare (topología de deploy/README.md) ese "último tramo"
+    # sería la IP de SALIDA de Cloudflare, compartida por muchos visitantes: el
+    # vhost embarcado lo resuelve con set_real_ip_from + real_ip_header
+    # CF-Connecting-IP, que restaura al visitante y mantiene correcto este 1.
+    # Si añades saltos de proxy de confianza, cuenta TODOS (Cloudflare
+    # incluido) y sube este valor: con el último salto no confiable, un cliente
+    # que llegue directo al origen puede forjar X-Forwarded-For y elegir su
+    # clave de throttle. Ver deploy/README.md y backend/.env.example.
     "NUM_PROXIES": env.int("NUM_PROXIES", default=1),
 }
 

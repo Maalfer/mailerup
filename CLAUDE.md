@@ -92,6 +92,13 @@ newsletter, los suscriptores y las campañas — eso es intencionado. Las reglas
    (`serve_resource`, sin firma — el control es que el nombre es un UUID4 no adivinable, no un
    token verificado; no subir ahí nada que no deba ser público conociendo su URL). **Cualquier
    vista nueva que liste o exponga datos debe heredar `IsAuthenticated` (no poner `AllowAny`).**
+   Además, la confirmación de alta (`/verify-subscription/`) solo deshace bajas/rebotes con el
+   POST explícito del titular (página intermedia con botón): el GET nunca muta el estado de un
+   suscriptor no activo ni borra `AutomationSend` — un fetch automático (prefetcher de cliente de
+   correo, detonación de URLs del gateway de correo) no puede reactivar un opt-out. Al borrar
+   suscriptores (individual o bulk) se registra su email en `DeletedSubscriber` (lista de
+   supresión): los tokens firmados anteriores al borrado mueren con él y `/subscribe` no les
+   envía correos (misma página genérica, sin crear fila ni SignupAttempt).
 3. **Solo el admin ve/edita las credenciales SMTP.** `smtp_password` es `write_only` en `UserSerializer` (nunca se devuelven
    en `GET /api/auth/me/`; la UI solo recibe flags `*_set`). Los campos `ADMIN_ONLY_FIELDS`
    (provider/SMTP/footer) solo los modifica un admin; un no-admin los hereda en lectura pero
@@ -110,10 +117,18 @@ newsletter, los suscriptores y las campañas — eso es intencionado. Las reglas
 7. **No inyectar en `.env`.** `apps/accounts/env_file.update_env()` solo acepta claves de una
    allowlist (`SMTP_*`) y rechaza valores con `\n`/`\r`. No ampliar la allowlist a claves sensibles
    (SECRET_KEY, DATABASE_URL…) ni quitar la validación anti-salto-de-línea.
+7b. **El TLS hacia el relay SMTP verifica el certificado (CWE-295).** `SMTPSender` conecta siempre
+   con `ssl.create_default_context()` (verifica cadena + nombre de host, en 465 implícito y en 587
+   STARTTLS). Para relays autoalojados con CA propia existe `SMTP_CA_FILE` en el `.env`. Nunca
+   reconectar sin contexto ni añadir un "modo sin verificación": un MITM en la ruta recibiría
+   AUTH PLAIN con la contraseña de envío.
 8. **Rate-limiting.** Login (`scope "login"`, 10/min) y alta pública (`scope "subscribe"`, 30/min)
-   usan `ScopedRateThrottle`. El resto de la API autenticada no se limita (hay operaciones masivas
+   usan `ScopedRateThrottle`. El login del admin de Django (`/admin/login/`) pasa por el mismo
+   scope `login` vía `throttled_admin_login` (es una vista Django pura y DRF no la limita; ver
+   `urls.py`). El resto de la API autenticada no se limita (hay operaciones masivas
    legítimas). Para limitar un endpoint nuevo, dale `throttle_scope` y añade su rate en
-   `DEFAULT_THROTTLE_RATES`.
+   `DEFAULT_THROTTLE_RATES`. Toda vista que autentique cuentas debe quedar bajo un rate-limit:
+   no añadas otra ruta de login sin el scope `login`.
 9. **Las API keys (`ApiKey`/`ApiKeyAuthentication`, `apps/accounts`) equivalen a la cuenta admin.**
    Solo un admin puede crear/revocar claves (`ApiKeyListCreateView`/`ApiKeyDetailView`,
    `IsAdminUser`). Una clave activa autentica como `request.user` en **cualquier vista que la

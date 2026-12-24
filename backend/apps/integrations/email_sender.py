@@ -1,4 +1,6 @@
 import logging
+import os
+import ssl
 from abc import ABC, abstractmethod
 
 logger = logging.getLogger(__name__)
@@ -8,6 +10,8 @@ class BaseEmailSender(ABC):
     @abstractmethod
     def send(self, to_email, to_name, from_name, from_email, subject, html,
              campaign_id=None, subscriber_id=None, list_unsubscribe_url=None) -> str:
+        """Envía el correo y devuelve el Message-ID RFC usado para poder
+        correlacionar un posterior DSN con este envío concreto."""
         pass
 
 
@@ -41,19 +45,52 @@ class EmailSendError(Exception):
 
 
 class SMTPSender(BaseEmailSender):
-    def __init__(self, host, port, user, password, use_tls=True, use_ssl=False):
+    def __init__(self, host, port, user, password, use_tls=True, use_ssl=False, ca_file=None):
         self.host = host
         self.port = port
         self.user = user
         self.password = password
         self.use_tls = use_tls
         self.use_ssl = use_ssl
+        # CA propia para relays autoalojados con certificado autofirmado. Si es
+        # None, se lee SMTP_CA_FILE del .env en cada envío (mismo patrón que
+        # BOUNCE_EMAIL más abajo) para que el cambio no requiera reinicio.
+        self.ca_file = ca_file
+
+    def _ssl_context(self) -> "ssl.SSLContext":
+        """Contexto SSL que VERIFICA el certificado del relay (CWE-295).
+
+        Sin contexto, smtplib usa ssl._create_stdlib_context(), que no comprueba
+        ni la cadena ni el nombre del host: cualquier MITM en la ruta hacia el
+        relay (o que falsifique su DNS) completaba el handshake con un
+        certificado autofirmado de cualquier nombre y recibía después AUTH PLAIN
+        con la contraseña de envío y el mensaje completo. SMTP_CA_FILE apunta a
+        una CA propia para relays con certificado autofirmado legítimo — nunca
+        desactivar la verificación como alternativa.
+        """
+        ca_file = (self.ca_file or "").strip()
+        if not ca_file:
+            from apps.accounts.env_file import read_env_file
+            ca_file = (read_env_file().get("SMTP_CA_FILE") or "").strip()
+        if ca_file:
+            if not os.path.exists(ca_file):
+                raise EmailSendError(f"SMTP_CA_FILE no existe o no es legible: {ca_file}")
+            return ssl.create_default_context(cafile=ca_file)
+        return ssl.create_default_context()
+
+    @staticmethod
+    def _cert_error_message(host) -> str:
+        return (
+            f"El certificado TLS de {host} no es de confianza (cadena o nombre "
+            f"del host no válidos). Comprueba que el host configurado es el del "
+            f"relay; si tu relay usa una CA propia, apunta SMTP_CA_FILE a su "
+            f"certificado de CA en backend/.env."
+        )
 
     def send(self, to_email, to_name, from_name, from_email, subject, html,
              campaign_id=None, subscriber_id=None, list_unsubscribe_url=None):
         import smtplib
         import socket
-        import ssl as ssl_mod
         from email.message import EmailMessage
         from email.utils import formataddr, make_msgid, formatdate
 
@@ -96,11 +133,18 @@ class SMTPSender(BaseEmailSender):
         msg.set_content(html_to_text(html) or "Abre este correo en un cliente con soporte HTML.")
         msg.add_alternative(html, subtype="html")
 
+        # Contexto verificador ANTES de conectar: SMTP_SSL negocia el TLS
+        # implícito en el constructor y starttls() re-eleva la conexión, ambos
+        # con la misma política de verificación.
+        ctx = self._ssl_context()
+
         try:
             if self.use_ssl:
-                conn = smtplib.SMTP_SSL(self.host, self.port, timeout=20)
+                conn = smtplib.SMTP_SSL(self.host, self.port, timeout=20, context=ctx)
             else:
                 conn = smtplib.SMTP(self.host, self.port, timeout=20)
+        except ssl.SSLCertVerificationError:
+            raise EmailSendError(self._cert_error_message(self.host))
         except (socket.gaierror, socket.timeout, ConnectionRefusedError, OSError) as exc:
             raise EmailSendError(
                 f"No se pudo conectar a {self.host}:{self.port} ({exc.__class__.__name__}: {exc})"
@@ -110,9 +154,11 @@ class SMTPSender(BaseEmailSender):
             conn.ehlo()
             if not self.use_ssl and self.use_tls:
                 try:
-                    conn.starttls()
+                    conn.starttls(context=ctx)
                     conn.ehlo()
-                except (smtplib.SMTPException, ssl_mod.SSLError) as exc:
+                except ssl.SSLCertVerificationError:
+                    raise EmailSendError(self._cert_error_message(self.host))
+                except (smtplib.SMTPException, ssl.SSLError) as exc:
                     raise EmailSendError(f"STARTTLS falló: {exc}")
             if self.user:
                 try:
@@ -156,13 +202,18 @@ class SMTPSender(BaseEmailSender):
                 except Exception:
                     pass  # Best-effort cleanup — connection already gone
 
-        return f"smtp-{self.host}-{campaign_id or 'test'}-{subscriber_id or ''}"
+        # Devolvemos el Message-ID RFC real, no un id interno: el procesador
+        # de rebotes lo necesita para correlacionar el DSN entrante con ESTE
+        # envío concreto. Sin esa correlación, un NDR forjado con cualquier
+        # Final-Recipient podría silenciar a un suscriptor con historial.
+        return str(msg["Message-ID"])
 
 
 class NullSender(BaseEmailSender):
     """No envía nada, solo registra el ID. Para modo local sin proveedor."""
     def send(self, to_email, to_name, from_name, from_email, subject, html,
              campaign_id=None, subscriber_id=None, list_unsubscribe_url=None):
+        # Modo local: no hay envío real ni DSN que correlacionar.
         return f"local-{campaign_id or ''}-{subscriber_id or ''}"
 
 

@@ -259,14 +259,31 @@ class UnsubscribeView(APIView):
     @staticmethod
     def _apply_unsubscribe(data):
         """Marca al suscriptor como dado de baja (idempotente). Devuelve
-        (subscriber, already) o lanza Subscriber.DoesNotExist."""
+        (subscriber, already) o lanza Subscriber.DoesNotExist.
+
+        La baja es GLOBAL por email: la misma dirección puede existir como
+        varias filas Subscriber (una por lista). El enlace/token identifica una
+        fila, pero la promesa al usuario ("no volverás a recibir correos
+        nuestros") y RFC 8058 exigen parar todo el correo, así que se aplican
+        el estado y la cancelación de automatizaciones a TODAS las filas de ese
+        email del mismo usuario (igual que hace el procesado de rebotes duros).
+        """
         from django.utils import timezone
         subscriber = Subscriber.objects.get(pk=data["s"])
         already = subscriber.status == "unsubscribed"
+        now = timezone.now()
+        siblings = Subscriber.objects.filter(
+            email__iexact=subscriber.email,
+            list__user_id=subscriber.list.user_id,
+        )
+        # Idempotente: solo toca filas que siguen activas (no pisa unsubscribed_at
+        # de bajas anteriores) y repara inconsistencias legacy.
+        siblings.filter(status="active").update(status="unsubscribed", unsubscribed_at=now)
+        # Corta secuencias de automatización de TODAS las filas de este email.
+        AutomationEnrollment.objects.filter(
+            subscriber__in=siblings, status="active"
+        ).update(status="cancelled")
         if not already:
-            subscriber.status = "unsubscribed"
-            subscriber.unsubscribed_at = timezone.now()
-            subscriber.save(update_fields=["status", "unsubscribed_at"])
             campaign_id = data.get("c")
             if campaign_id:
                 try:
@@ -274,12 +291,6 @@ class UnsubscribeView(APIView):
                     EmailUnsubscribe.objects.create(campaign=campaign, subscriber=subscriber)
                 except Campaign.DoesNotExist:
                     pass
-            # La baja debe cortar también cualquier secuencia de automatización
-            # en curso: sin esto la matrícula seguía "active" y el scheduler
-            # continuaba enviando los pasos pendientes pese a la baja.
-            AutomationEnrollment.objects.filter(
-                subscriber=subscriber, status="active"
-            ).update(status="cancelled")
         return subscriber, already
 
     def post(self, request, token):

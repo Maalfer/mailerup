@@ -1,6 +1,9 @@
 from django.contrib import admin
 from django.urls import path, include
-from apps.accounts.views import CookieTokenObtainView, CookieTokenRefreshView, CookieTokenLogoutView
+from apps.accounts.views import (
+    CookieTokenObtainView, CookieTokenRefreshView, CookieTokenLogoutView,
+    throttled_admin_login,
+)
 from apps.analytics.views import (
     UnsubscribeView, TrackOpenView, TrackClickView,
     TrackAutoOpenView, TrackAutoClickView, TrackVisitView,
@@ -11,6 +14,12 @@ from apps.subscribers.views import PublicAddSubscriberView
 from apps.integrations.webhooks import PurchaseWebhookView
 
 urlpatterns = [
+    # Login del admin de Django con el MISMO throttle "login" (10/min) que la
+    # API. Debe ir ANTES de admin.site.urls para que capture /admin/login/;
+    # reverse('admin:login') sigue resolviendo igual (delega en admin.site.login).
+    # Sin este wrapper, /admin/login/ era la única vista de login sin límite
+    # (CWE-307): permitía adivinar contraseñas de cuentas staff sin throttle.
+    path('admin/login/', throttled_admin_login),
     path('admin/', admin.site.urls),
     # Public endpoints embedded in emails (must be clean URLs)
     path('u/<str:token>/', UnsubscribeView.as_view(), name='public-unsubscribe'),

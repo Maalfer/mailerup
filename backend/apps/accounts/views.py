@@ -1,12 +1,18 @@
+import logging
+import math
 import os
 from django.conf import settings
+from django.contrib import admin
 from django.contrib.auth import get_user_model
-from django.http import FileResponse, Http404
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.http import FileResponse, Http404, JsonResponse
 from django.utils.text import slugify
 from rest_framework import generics, permissions, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
@@ -17,6 +23,7 @@ from .serializers import (
 from .serializers import get_admin_user
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
 
 
 PROVIDER_PRESETS = {
@@ -217,9 +224,17 @@ class ChangePasswordView(APIView):
         serializer = ChangePasswordSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = request.user
+        new_password = serializer.validated_data["new_password"]
         if not user.check_password(serializer.validated_data["current_password"]):
             return Response({"detail": "Contraseña actual incorrecta."}, status=status.HTTP_400_BAD_REQUEST)
-        user.set_password(serializer.validated_data["new_password"])
+        # Los admins también cambian su contraseña aquí; sin validate_password
+        # una cuenta staff podía quedar con "12345678" (oráculo de fuerza bruta
+        # en /admin/login/, CWE-307).
+        try:
+            validate_password(new_password, user=user)
+        except DjangoValidationError as e:
+            return Response({"detail": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
+        user.set_password(new_password)
         user.save()
         return Response({"detail": "Contraseña actualizada."})
 
@@ -239,6 +254,18 @@ class AdminUserDetailView(generics.RetrieveUpdateDestroyAPIView):
 
     def destroy(self, request, *args, **kwargs):
         target = self.get_object()
+        # Jerarquía: un admin de producto (is_staff sin is_superuser) nunca toca
+        # la cuenta del superusuario de instalación (createsuperuser), que el
+        # producto crea sin is_superuser y no debe poder escalar a alcanzar.
+        if target.is_superuser and not request.user.is_superuser:
+            logger.warning(
+                "Intento de %s de eliminar al superusuario %s denegado (actor no superuser).",
+                request.user.id, target.id,
+            )
+            return Response(
+                {"detail": "No puedes modificar la cuenta de un superusuario."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         if target.id == request.user.id:
             return Response(
                 {"detail": "No puedes eliminarte a ti mismo."},
@@ -253,6 +280,35 @@ class AdminUserDetailView(generics.RetrieveUpdateDestroyAPIView):
 
     def update(self, request, *args, **kwargs):
         target = self.get_object()
+        # Jerarquía (ver destroy): sin is_superuser no se toca —ni contraseña,
+        # ni email, ni rol— la cuenta de un superusuario.
+        if target.is_superuser and not request.user.is_superuser:
+            logger.warning(
+                "Intento de %s de modificar al superusuario %s denegado (actor no superuser).",
+                request.user.id, target.id,
+            )
+            return Response(
+                {"detail": "No puedes modificar la cuenta de un superusuario."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        # Ningún cambio de contraseña por esta ruta sin probar quién actúa
+        # (mismo criterio que ChangePasswordView): sesión robada o staff con
+        # la sesión abierta no basta para fijar la credencial de otro usuario.
+        # Solo el superusuario —equivalente al admin de Django— puede hacerlo
+        # sin current_password; crea/recupera cuentas como el dueño.
+        new_password = request.data.get("password")
+        if new_password and not request.user.is_superuser:
+            current = request.data.get("current_password")
+            if not current:
+                return Response(
+                    {"current_password": ["Este campo es requerido."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not request.user.check_password(current):
+                return Response(
+                    {"current_password": ["Contraseña actual incorrecta."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         if (
             target.is_staff
             and request.data.get("is_admin") is False
@@ -262,7 +318,13 @@ class AdminUserDetailView(generics.RetrieveUpdateDestroyAPIView):
                 {"detail": "No puedes quitar el rol admin al último admin."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        return super().update(request, *args, **kwargs)
+        response = super().update(request, *args, **kwargs)
+        if new_password and response.status_code < 400:
+            logger.warning(
+                "Contraseña de usuario %s cambiada por el usuario %s vía /api/auth/users/.",
+                target.id, request.user.id,
+            )
+        return response
 
 
 # --- Admin-only: API keys (subscriber creation + full campaign management) ---
@@ -442,6 +504,36 @@ class CookieTokenObtainView(APIView):
         response = Response({'detail': 'ok'})
         _set_token_cookies(response, data['access'], data['refresh'])
         return response
+
+
+# --- Login del admin de Django con el mismo límite que la API -------------
+# /admin/login/ (admin.site.login) autentica las MISMAS cuentas staff que la
+# API pero es una vista Django pura: DRF nunca le aplica el ScopedRateThrottle
+# del scope "login", así que era la única puerta de login sin límite (CWE-307).
+# Un atacante sin cuenta podía adivinar contraseñas de staff a la velocidad
+# del servidor (oráculo exacto: 302+cookie vs 200) y reutilizarlas en la API.
+# Este wrapper aplica el mismo scope "login" (10/min por IP, con el mismo
+# get_ident anti-spoofing de X-Forwarded-For/NUM_PROXIES) y delega en la
+# vista original, que mantiene CSRF, redirect y sesión intactos.
+
+class _AdminLoginThrottleStub:
+    """Lo único que ScopedRateThrottle necesita de la vista: throttle_scope."""
+
+    throttle_scope = "login"
+
+
+def throttled_admin_login(request, *args, **kwargs):
+    throttle = ScopedRateThrottle()
+    if not throttle.allow_request(request, _AdminLoginThrottleStub()):
+        wait = throttle.wait() or 0
+        retry_after = math.ceil(wait) if wait > 0 else 60
+        response = JsonResponse(
+            {"detail": f"Request was throttled. Expected available in {retry_after} seconds."},
+            status=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+        response["Retry-After"] = str(retry_after)
+        return response
+    return admin.site.login(request, *args, **kwargs)
 
 
 class CookieTokenRefreshView(APIView):
