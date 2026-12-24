@@ -67,11 +67,29 @@ PROVIDER_DOMAINS = {
 _lock = threading.Lock()
 
 
-def _load_state():
+# ── Circuito local (SMTP de la propia máquina) ──────────────────────────────
+# Si el postfix local se cae o rechaza la autenticación, cada intento falla:
+# sin este corte, campañas enteras "se envían" a un buzón roto (pérdida
+# silenciosa) y las automatizaciones reintentan sin fin. Tras
+# LOCAL_ERROR_THRESHOLD fallos consecutivos se pausa TODO el envío durante
+# LOCAL_PAUSE_HOURS (el watchdog avisa); el primer envío con éxito reabre.
+LOCAL_ERROR_THRESHOLD = int(getattr(settings, "THROTTLE_LOCAL_ERROR_THRESHOLD", 15))
+LOCAL_PAUSE_HOURS = float(getattr(settings, "THROTTLE_LOCAL_PAUSE_HOURS", 2))
+LOCAL_KEY = "__local__"
+
+# ── Heartbeat del scheduler ─────────────────────────────────────────────────
+# El scheduler escribe aquí en cada tick; el watchdog avisa si el fichero
+# envejece (hilo muerto / proceso colgado sin que systemd lo note).
+HEARTBEAT_PATH = os.path.join(os.path.dirname(STATE_PATH), "scheduler_heartbeat.json")
+
+
+def _load_full_state():
     try:
         with open(STATE_PATH, encoding="utf-8") as fh:
             raw = json.load(fh)
-        return raw.get("groups", {}) if isinstance(raw, dict) else {}
+        if not isinstance(raw, dict):
+            return {}
+        return raw
     except FileNotFoundError:
         return {}
     except Exception:
@@ -79,12 +97,80 @@ def _load_state():
         return {}
 
 
-def _save_state(groups):
+def _save_full_state(raw):
     os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
     tmp = STATE_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"groups": groups}, fh, indent=2)
+        json.dump(raw, fh, indent=2)
     os.replace(tmp, STATE_PATH)
+
+
+def _load_state():
+    return _load_full_state().get("groups", {})
+
+
+def _save_state(groups):
+    raw = _load_full_state()
+    raw["groups"] = groups
+    _save_full_state(raw)
+
+
+def local_paused():
+    """(pausado, motivo) — circuito por fallos locales de SMTP."""
+    raw = _load_full_state()
+    entry = raw.get(LOCAL_KEY) or {}
+    until = float(entry.get("until", 0))
+    if time.time() < until:
+        mins = int((until - time.time()) / 60)
+        return True, f"SMTP local en pausa ~{mins}min tras {entry.get('consecutive', '?')} errores: {entry.get('last_error', '')[:120]}"
+    return False, None
+
+
+def record_send_result(ok, err=""):
+    """Registrar el resultado de un intento de envío real (éxito o excepción).
+    Encadena fallos consecutivos y abre el circuito local al superar el umbral."""
+    with _lock:
+        raw = _load_full_state()
+        entry = raw.get(LOCAL_KEY) or {}
+        if ok:
+            if entry.get("consecutive"):
+                log.info("SMTP local: envío correcto tras %s errores consecutivos; circuito reabierto", entry["consecutive"])
+            raw[LOCAL_KEY] = {"consecutive": 0, "until": 0, "last_error": ""}
+            _save_full_state(raw)
+            return
+        consecutive = int(entry.get("consecutive", 0)) + 1
+        entry["consecutive"] = consecutive
+        entry["last_error"] = (err or "")[:300]
+        if consecutive >= LOCAL_ERROR_THRESHOLD and time.time() >= float(entry.get("until", 0)):
+            entry["until"] = time.time() + LOCAL_PAUSE_HOURS * 3600
+            log.critical(
+                "SMTP LOCAL EN PAUSA %.0fh: %s fallos consecutivos (último: %s). "
+                "Revisa postfix/dovecot — el watchdog también avisará.",
+                LOCAL_PAUSE_HOURS, consecutive, entry["last_error"][:120],
+            )
+        raw[LOCAL_KEY] = entry
+        _save_full_state(raw)
+
+
+def heartbeat(note=""):
+    """Marca de vida del scheduler (fichero aparte, nunca toca el circuito)."""
+    try:
+        os.makedirs(os.path.dirname(HEARTBEAT_PATH), exist_ok=True)
+        tmp = HEARTBEAT_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"ts": time.time(), "note": note}, fh)
+        os.replace(tmp, HEARTBEAT_PATH)
+    except Exception:
+        log.exception("No se pudo escribir el heartbeat del scheduler")
+
+
+def heartbeat_age_seconds():
+    try:
+        with open(HEARTBEAT_PATH, encoding="utf-8") as fh:
+            return max(0, time.time() - float(json.load(fh).get("ts", 0)))
+    except Exception:
+        return None  # nunca escrito
+
 
 
 def _parts_of(domain):
@@ -144,8 +230,12 @@ def admission(email):
 
     Llamar UNA VEZ por cada envío que se vaya a intentar (consume cupo de
     sonda). Gestiona las transiciones cooldown → sonda → abierto de forma
-    perezosa, con persistencia en disco.
+    perezosa, con persistencia en disco. El circuito LOCAL (postfix caído)
+    tiene prioridad sobre todo lo demás.
     """
+    paused, pause_reason = local_paused()
+    if paused:
+        return False, pause_reason, False
     group, _ = domain_group(email)
     now = time.time()
     with _lock:
@@ -226,7 +316,15 @@ def status():
     now = time.time()
     out = {}
     with _lock:
-        groups = _load_state()
+        raw = _load_full_state()
+    local = raw.get(LOCAL_KEY) or {}
+    if local.get("consecutive") or time.time() < float(local.get("until", 0)):
+        out["smtp_local"] = {
+            "errores_consecutivos": local.get("consecutive", 0),
+            "pausado": time.time() < float(local.get("until", 0)),
+            "ultimo_error": (local.get("last_error") or "")[:200],
+        }
+    groups = raw.get("groups", {})
     for group, entry in groups.items():
         info = {}
         remaining_min = int((float(entry.get("until", 0)) - now) / 60)

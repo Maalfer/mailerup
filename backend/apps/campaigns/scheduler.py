@@ -68,6 +68,15 @@ def _tick():
     from django.db import close_old_connections
     from .tasks import process_sending_campaigns
 
+    # Marca de vida para el watchdog: si este fichero envejece más de
+    # ~15 min, el hilo del scheduler está muerto o colgado aunque el
+    # proceso siga "activo" para systemd.
+    try:
+        from apps.integrations import throttle as _throttle
+        _throttle.heartbeat(note="tick")
+    except Exception:
+        log.exception("No se pudo escribir el heartbeat")
+
     # Este hilo vive fuera del ciclo request/response, así que Django nunca
     # detecta ni repone conexiones muertas (p.ej. tras un restart de postgres
     # por unattended-upgrades). Lo hacemos a mano en cada tick, igual que

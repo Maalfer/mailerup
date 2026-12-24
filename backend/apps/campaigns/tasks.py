@@ -48,6 +48,7 @@ def _deliver(campaign, sender, subscriber):
     """Send one email and record the CampaignSend. Returns True if a new send
     was attempted, False if it was already sent (claimed by another worker)."""
     from .models import CampaignSend
+    from apps.integrations import throttle
 
     # Claim the recipient first so concurrent schedulers (e.g. multiple workers)
     # never send the same email twice — unique_together(campaign, subscriber).
@@ -86,7 +87,13 @@ def _deliver(campaign, sender, subscriber):
             subscriber_id=str(subscriber.id),
             list_unsubscribe_url=unsub_url,
         )
+        throttle.record_send_result(True)
     except Exception as exc:
+        # Registrar el fallo en el circuito LOCAL: si el postfix local está
+        # caído, al superar el umbral se pausa todo el envío (y el watchdog
+        # avisa) en lugar de marcar toda la campaña como "enviada" a un buzón
+        # roto.
+        throttle.record_send_result(False, str(exc))
         logger.exception(
             "Error sending campaign %s to subscriber %s: %s",
             campaign.id, subscriber.id, exc,
@@ -194,6 +201,14 @@ def process_sending_campaigns(budget):
     from apps.integrations import throttle
 
     if budget <= 0:
+        return 0
+
+    # Circuito LOCAL: si el postfix de la máquina está caído/rechazando la
+    # autenticación, no se intenta nada (evita marcar envíos como fallidos en
+    # cadena y deja de quemar la cola con errores).
+    paused, pause_reason = throttle.local_paused()
+    if paused:
+        log.warning("Envío de campañas pausado: %s", pause_reason)
         return 0
 
     remaining = budget

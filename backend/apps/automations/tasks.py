@@ -68,6 +68,13 @@ def process_automation_queue():
     from apps.analytics.views import make_unsubscribe_token, make_auto_track_token
     from django.conf import settings
 
+    # Circuito LOCAL: con el postfix caído no recorrer enrollamientos en vano
+    # (antes cada paso fallaba y se reintentaba cada vuelta, sin fin).
+    paused, pause_reason = throttle.local_paused()
+    if paused:
+        logger.warning("Automatizaciones pausadas: %s", pause_reason)
+        return
+
     href_re = re.compile(r'href="([^"]+)"', re.IGNORECASE)
 
     base = settings.PUBLIC_BASE_URL.rstrip("/")
@@ -187,7 +194,9 @@ def process_automation_queue():
                     # automatización; antes solo la llevaban las campañas.
                     list_unsubscribe_url=unsub_url,
                 )
-            except Exception:
+                throttle.record_send_result(True)
+            except Exception as exc:
+                throttle.record_send_result(False, str(exc))
                 logger.exception("Error sending automation step %s to %s", step.id, subscriber.email)
                 # No marcamos el paso como enviado: no creamos AutomationSend ni
                 # avanzamos last_step_sent. Así el scheduler lo reintenta en la

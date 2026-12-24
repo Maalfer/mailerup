@@ -1,0 +1,6 @@
+[Unit]
+Description=MailQueue Watch — vigilancia de atascos en la cola de Postfix
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/check_mailqueue.sh
