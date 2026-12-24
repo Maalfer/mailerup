@@ -110,6 +110,8 @@ docker compose exec web python manage.py createsuperuser
 
 La app queda escuchando en `127.0.0.1:${NGINX_HOST_PORT}` (por defecto **8110**). Pon delante tu **nginx/Cloudflare con TLS** haciendo `proxy_pass` a ese puerto.
 
+> ⚠️ **Rate-limit y `NUM_PROXIES`**: el throttle de login/alta identifica al cliente con el tramo N-ésimo (desde el final) de `X-Forwarded-For`. En esta cadena hay DOS nginx delante de Django: deja `NUM_PROXIES=2` en `backend/.env` (3 si además hay Cloudflare delante). Si lo dejas en 1, la clave del throttle sería la IP del nginx intermedio y todos los clientes compartirían cubo — un atacante podría bloquear el login de terceros. Más detalle en `backend/.env.example` y `deploy/README.md`.
+
 ## Actualizar
 
 ```bash

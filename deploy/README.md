@@ -27,6 +27,33 @@ Cloudflare (TLS) ──► nginx del HOST (443) ──┬─ /                �
 - **SMTP**: Postfix del host (`SMTP_HOST=127.0.0.1`).
 - **Estáticos**: whitenoise (vía uvicorn). **Media**: `/opt/mailerup/backend/media/`.
 
+## Cloudflare y la IP del visitante (importante para el rate-limit)
+
+La cadena documentada es `Cloudflare (TLS) → nginx del HOST → uvicorn`. Detrás de
+Cloudflare, la conexión TCP que nginx ve viene de una **IP de salida de Cloudflare**,
+compartida por muchos visitantes. El throttle de la app (login 10/min, subscribe
+30/min; ver `CLAUDE.md` regla 8 y `backend/mailerup/settings/base.py`) identifica al
+cliente con `NUM_PROXIES=1` (último tramo de `X-Forwarded-For`, que es lo que nginx
+añade desde `$remote_addr`).
+
+Por eso el vhost embarcado (`newsletter.example.com`) incluye el bloque
+`set_real_ip_from <rangos de Cloudflare>` + `real_ip_header CF-Connecting-IP`: nginx
+restaura la dirección del visitante y `NUM_PROXIES=1` sigue siendo correcto. **No
+quites ese bloque** si sirves la app detrás de Cloudflare (rangos oficiales:
+<https://www.cloudflare.com/ips/> — revísalos si Cloudflare los actualiza):
+
+- Sin restauración, un atacante sin cuenta agota el cubo compartido (10/min) y
+  deja sin login/alta a los visitantes que salgan por esa misma IP de Cloudflare,
+  además de conseguir más intentos de fuerza bruta por cada IP de salida.
+- Si cambias la topología (nuevo proxy delante, Cloudflare Enterprise con proxy
+  intermedio, etc.), cuenta **todos los saltos de proxy de confianza** y ajusta
+  `NUM_PROXIES` en `backend/.env` (ver `backend/.env.example`). Subirlo sin más no
+  vale: si el último salto no es de confianza, un cliente que llegue directo al
+  origen puede forjar `X-Forwarded-For` y elegir su clave de throttle.
+- El bloque `set_real_ip_from` solo confía en IPs de los rangos de Cloudflare: una
+  conexión directa que forje `CF-Connecting-IP` no viene de esos rangos y el header
+  se ignora.
+
 ## Instalación desde cero (resumen)
 
 ```bash
