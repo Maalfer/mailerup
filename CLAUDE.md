@@ -111,9 +111,12 @@ newsletter, los suscriptores y las campañas — eso es intencionado. Las reglas
    allowlist (`SMTP_*`) y rechaza valores con `\n`/`\r`. No ampliar la allowlist a claves sensibles
    (SECRET_KEY, DATABASE_URL…) ni quitar la validación anti-salto-de-línea.
 8. **Rate-limiting.** Login (`scope "login"`, 10/min) y alta pública (`scope "subscribe"`, 30/min)
-   usan `ScopedRateThrottle`. El resto de la API autenticada no se limita (hay operaciones masivas
+   usan `ScopedRateThrottle`. El login del admin de Django (`/admin/login/`) pasa por el mismo
+   scope `login` vía `throttled_admin_login` (es una vista Django pura y DRF no la limita; ver
+   `urls.py`). El resto de la API autenticada no se limita (hay operaciones masivas
    legítimas). Para limitar un endpoint nuevo, dale `throttle_scope` y añade su rate en
-   `DEFAULT_THROTTLE_RATES`.
+   `DEFAULT_THROTTLE_RATES`. Toda vista que autentique cuentas debe quedar bajo un rate-limit:
+   no añadas otra ruta de login sin el scope `login`.
 9. **Las API keys (`ApiKey`/`ApiKeyAuthentication`, `apps/accounts`) equivalen a la cuenta admin.**
    Solo un admin puede crear/revocar claves (`ApiKeyListCreateView`/`ApiKeyDetailView`,
    `IsAdminUser`). Una clave activa autentica como `request.user` en **cualquier vista que la

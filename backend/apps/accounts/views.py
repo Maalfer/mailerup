@@ -1,13 +1,18 @@
 import logging
+import math
 import os
 from django.conf import settings
+from django.contrib import admin
 from django.contrib.auth import get_user_model
-from django.http import FileResponse, Http404
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.http import FileResponse, Http404, JsonResponse
 from django.utils.text import slugify
 from rest_framework import generics, permissions, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
@@ -219,9 +224,17 @@ class ChangePasswordView(APIView):
         serializer = ChangePasswordSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = request.user
+        new_password = serializer.validated_data["new_password"]
         if not user.check_password(serializer.validated_data["current_password"]):
             return Response({"detail": "Contraseña actual incorrecta."}, status=status.HTTP_400_BAD_REQUEST)
-        user.set_password(serializer.validated_data["new_password"])
+        # Los admins también cambian su contraseña aquí; sin validate_password
+        # una cuenta staff podía quedar con "12345678" (oráculo de fuerza bruta
+        # en /admin/login/, CWE-307).
+        try:
+            validate_password(new_password, user=user)
+        except DjangoValidationError as e:
+            return Response({"detail": " ".join(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
+        user.set_password(new_password)
         user.save()
         return Response({"detail": "Contraseña actualizada."})
 
@@ -491,6 +504,36 @@ class CookieTokenObtainView(APIView):
         response = Response({'detail': 'ok'})
         _set_token_cookies(response, data['access'], data['refresh'])
         return response
+
+
+# --- Login del admin de Django con el mismo límite que la API -------------
+# /admin/login/ (admin.site.login) autentica las MISMAS cuentas staff que la
+# API pero es una vista Django pura: DRF nunca le aplica el ScopedRateThrottle
+# del scope "login", así que era la única puerta de login sin límite (CWE-307).
+# Un atacante sin cuenta podía adivinar contraseñas de staff a la velocidad
+# del servidor (oráculo exacto: 302+cookie vs 200) y reutilizarlas en la API.
+# Este wrapper aplica el mismo scope "login" (10/min por IP, con el mismo
+# get_ident anti-spoofing de X-Forwarded-For/NUM_PROXIES) y delega en la
+# vista original, que mantiene CSRF, redirect y sesión intactos.
+
+class _AdminLoginThrottleStub:
+    """Lo único que ScopedRateThrottle necesita de la vista: throttle_scope."""
+
+    throttle_scope = "login"
+
+
+def throttled_admin_login(request, *args, **kwargs):
+    throttle = ScopedRateThrottle()
+    if not throttle.allow_request(request, _AdminLoginThrottleStub()):
+        wait = throttle.wait() or 0
+        retry_after = math.ceil(wait) if wait > 0 else 60
+        response = JsonResponse(
+            {"detail": f"Request was throttled. Expected available in {retry_after} seconds."},
+            status=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+        response["Retry-After"] = str(retry_after)
+        return response
+    return admin.site.login(request, *args, **kwargs)
 
 
 class CookieTokenRefreshView(APIView):

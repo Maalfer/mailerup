@@ -1,5 +1,7 @@
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 
 from .models import ApiKey
 
@@ -188,6 +190,23 @@ class AdminUserSerializer(serializers.ModelSerializer):
         model = User
         fields = ("id", "email", "username", "company", "is_admin", "date_joined", "password", "current_password")
         read_only_fields = ("id", "date_joined")
+
+    def validate(self, attrs):
+        pw = attrs.get("password")
+        if pw:
+            # Contraseñas triviales ("12345678") permitían crear/actualizar admins
+            # sin más política que min_length=8. validate_password añade los
+            # validadores estándar de Django (similitud con email/username,
+            # common passwords, todo-números). En update usa la instancia real
+            # para el validador de similitud; en create, un proxy con los attrs.
+            user = self.instance or User(
+                **{k: v for k, v in attrs.items() if k in ("email", "username", "company")}
+            )
+            try:
+                validate_password(pw, user=user)
+            except DjangoValidationError as e:
+                raise serializers.ValidationError({"password": list(e.messages)})
+        return attrs
 
     def create(self, validated_data):
         validated_data.pop("current_password", None)
