@@ -45,7 +45,7 @@ rsync -az --delete frontend/dist/ usuario@vps:/var/www/mailerup/dist/
 | `integrations` | `SMTPSender`, `NullSender` (`get_sender`)                    |
 | `forms`        | Formularios de suscripción (label `subscription_forms`) + doble opt-in / verificación        |
 
-**Inquilino compartido**: los datos cuelgan del primer admin (`get_admin_user()`); los usuarios autenticados comparten suscriptores/campañas (intencionado).
+**Inquilino compartido**: los datos cuelgan del primer admin (`get_admin_user()`); los usuarios autenticados comparten suscriptores/campañas (intencionado). El alcance real de la compartición es **todo el panel salvo la gestión de usuarios**: un no-admin ve y opera suscriptores, campañas, analíticas, entregabilidad, formularios, automatizaciones, almacenamiento y ajustes (así lo muestran el menú `Layout.jsx` y las rutas; solo `/users` va tras `RequireAdmin`, y en el backend solo usuarios/API-keys/db-export son `IsAdminUser`). Las credenciales SMTP y los campos `ADMIN_ONLY_FIELDS` son la excepción: un no-admin los hereda en lectura vía `get_sender()` pero no puede escribirlos. Si algún día se decide restringir automatizaciones/recursos a admins, es una decisión de producto: declarar `permission_classes` explícitos en esos ViewSets y ocultar sus rutas en el frontend.
 
 ## Modelo de seguridad (PRIORIDAD MÁXIMA — no romper)
 
@@ -58,7 +58,7 @@ Los 8 invariantes están en `CLAUDE.md`. En resumen:
 5. **Aislamiento por propietario** en serializers (queryset acotado en `get_fields()`, evita IDOR/CWE-639).
 6. **Entrada pública siempre escapada** (`django.utils.html.escape`); color validado a hex.
 7. **No inyectar en `.env`** (allowlist `SMTP_*`, sin saltos de línea).
-8. **Rate-limiting** por `throttle_scope` (login 10/min, subscribe 30/min). El login del admin de Django (`/admin/login/`) pasa por el mismo scope `login` (`throttled_admin_login`); no añadas otra ruta de login sin el scope `login`. La reactivación de bajas/rebotes (`/verify-subscription/`) exige POST del titular (el GET solo muestra la página intermedia); no reintroducir cambios de estado en GET para suscriptores no activos. Borrar suscriptores registra el email en `DeletedSubscriber` (supresión): sus tokens viejos mueren y `/subscribe` no les envía correos.
+8. **Rate-limiting** por `throttle_scope` (login 10/min, subscribe 30/min). El login del admin de Django (`/admin/login/`) pasa por el mismo scope `login` (`throttled_admin_login`); no añadas otra ruta de login sin el scope `login`. La reactivación de bajas/rebotes (`/verify-subscription/`) exige POST del titular (el GET solo muestra la página intermedia); no reintroducir cambios de estado en GET para suscriptores no activos. Borrar suscriptores registra el email en `DeletedSubscriber` (supresión): sus tokens viejos mueren y `/subscribe` no les envía correos. Valores con función de seguridad (Message-ID de los envíos, boundary MIME) se generan con `secrets`, nunca con `random`/`make_msgid`.
 
 ## Reglas que respetar
 

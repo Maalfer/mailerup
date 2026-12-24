@@ -12,6 +12,12 @@ Environment=DJANGO_SETTINGS_MODULE=mailerup.settings.production
 ExecStart=/opt/mailerup/backend/.venv/bin/uvicorn mailerup.asgi:application --host 127.0.0.1 --port 8100 --workers 1
 Restart=always
 RestartSec=3
+# Defensa contra OOM del host (VPS 1 GB de RAM + 2 GB de swap): si el proceso
+# supera el límite, systemd lo mata y Restart=always lo levanta en ~3 s, en
+# vez de hundir la máquina entera en swap (el resto del sistema sigue vivo).
+# Sintoniza si los imports/exports de suscriptores crecen.
+MemoryHigh=600M
+MemoryMax=900M
 NoNewPrivileges=true
 
 [Install]

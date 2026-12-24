@@ -224,10 +224,11 @@ def process_bounce_mailbox():
                 throttle.trip(addr, status=status, diag=diag)
 
             # El Message-ID es único por envío (lo genera SMTPSender con
-            # make_msgid al enviar). Exigir que corresponda a un envío real
-            # es lo que impide que un NDR falso cambie el estado del
-            # suscriptor: el atacante no conoce el Message-ID de un mensaje
-            # enviado a la víctima.
+            # secrets.randbits al enviar; criptográficamente impredecible).
+            # Exigir que corresponda a un envío real es lo que impide que un
+            # NDR falso cambie el estado del suscriptor: el atacante no conoce
+            # ni puede predecir el Message-ID de un mensaje enviado a la
+            # víctima.
             mid_filter = _matching_send_filter(message_id)
             last_send = (
                 CampaignSend.objects.filter(mid_filter, subscriber__in=subs)

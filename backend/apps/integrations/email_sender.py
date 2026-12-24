@@ -89,10 +89,12 @@ class SMTPSender(BaseEmailSender):
 
     def send(self, to_email, to_name, from_name, from_email, subject, html,
              campaign_id=None, subscriber_id=None, list_unsubscribe_url=None):
+        import secrets
         import smtplib
         import socket
+        import time
         from email.message import EmailMessage
-        from email.utils import formataddr, make_msgid, formatdate
+        from email.utils import formataddr, formatdate
 
         if not self.host:
             raise EmailSendError("Falta el host SMTP en ajustes.")
@@ -116,7 +118,22 @@ class SMTPSender(BaseEmailSender):
         # incluye en h=) pero el relay de salida (admin.relay.raiolanetworks.com)
         # le añade/reescribe uno DESPUÉS de firmar, rompiendo la firma. Fijándolo
         # aquí, com1033 firma este Message-ID y el relay ya no lo toca → DKIM pass.
-        msg["Message-ID"] = make_msgid(domain=final_from.rsplit("@", 1)[-1])
+        # La parte aleatoria se genera con CSPRNG (secrets.randbits), NO con
+        # make_msgid(): make_msgid usa random.getrandbits(64) —MT19937, no
+        # criptográfico— y el boundary MIME que genera email.generator usa
+        # random.randrange del MISMO estado global. Con el despliegue
+        # documentado de 1 worker (web + scheduler comparten estado), 127/128
+        # bits por email son observables desde los correos recibidos y ~400
+        # correos bastan para recuperar el estado por álgebra GF(2) y predecir
+        # el Message-ID del siguiente envío. El Message-ID es la credencial de
+        # correlación de los NDR (bounce_processing solo acepta un DSN cuyo
+        # Message-ID case con un envío real: asumía que era impredecible), así
+        # que predecible = falsificación de rebotes (CWE-338). Se conserva el
+        # formato <timeval.pid.rand@dominio> para que el relay no lo reescriba.
+        msg["Message-ID"] = (
+            f"<{int(time.time() * 100)}.{os.getpid()}.{secrets.randbits(64)}"
+            f"@{final_from.rsplit('@', 1)[-1]}>"
+        )
         msg["Date"] = formatdate(localtime=True)
         # Cabeceras de baja en un clic (RFC 8058). Gmail/Yahoo las exigen a
         # remitentes masivos: muestran el botón "Cancelar suscripción" y, al
@@ -132,6 +149,12 @@ class SMTPSender(BaseEmailSender):
         msg["Feedback-ID"] = f"{campaign_id or 'automation'}:newsletter:mailerup:{_fb_dom}"
         msg.set_content(html_to_text(html) or "Abre este correo en un cliente con soporte HTML.")
         msg.add_alternative(html, subtype="html")
+        # Boundary MIME también con CSPRNG: el generator estándar (_make_boundary)
+        # usa random.randrange del mismo estado MT19937 y filtraba otros 63 bits
+        # observables por email, que es lo que hacía viable la recuperación del
+        # estado junto al Message-ID (127/128 bits por correo). Fijarlo antes de
+        # serializar hace que el generator no invoque _make_boundary.
+        msg.set_boundary(f"=============== {secrets.randbits(63):015d} ==")
 
         # Contexto verificador ANTES de conectar: SMTP_SSL negocia el TLS
         # implícito en el constructor y starttls() re-eleva la conexión, ambos

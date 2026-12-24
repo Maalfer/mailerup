@@ -80,7 +80,11 @@ cd backend && python manage.py runserver  # DJANGO_SETTINGS_MODULE=mailerup.sett
 MailerUp es un **inquilino compartido**: existe un usuario admin (`is_staff=True`) y los datos
 (suscriptores, campañas, formularios, automatizaciones) pertenecen a ese admin vía
 `get_admin_user()`. Todos los usuarios **autenticados** comparten lectura/escritura de la
-newsletter, los suscriptores y las campañas — eso es intencionado. Las reglas inviolables:
+newsletter, los suscriptores y las campañas — eso es intencionado. El alcance real de la
+compartición es **todo el panel salvo la gestión de usuarios** (así lo reflejan el menú y las
+rutas del frontend: solo `/users` va tras `RequireAdmin`; en el backend solo usuarios,
+API-keys y db-export son `IsAdminUser`). Las credenciales SMTP y los campos
+`ADMIN_ONLY_FIELDS` sí son admin-only. Las reglas inviolables:
 
 1. **Nadie se registra solo.** No hay endpoint público de alta. Las cuentas las crea únicamente
    un admin en `POST /api/auth/users/` (`IsAdminUser`) o `manage.py createsuperuser`. **Nunca**
@@ -140,6 +144,15 @@ newsletter, los suscriptores y las campañas — eso es intencionado. Las reglas
    alcance — no lo hagas en vistas que expongan/modifiquen credenciales de proveedor,
    gestión de usuarios o cualquier dato fuera de "suscriptores + campañas" sin decidirlo
    explícitamente (y documentarlo aquí).
+10. **Valores con función de seguridad se generan con CSPRNG (`secrets`/`os.urandom`), nunca
+   con `random`** (MT19937, predecible). Ejemplo crítico: el `Message-ID` que
+   `SMTPSender` genera con `secrets.randbits(64)` es la credencial de correlación de los
+   NDR (`bounce_processing` solo acepta un DSN cuyo Message-ID case con un envío real) y el
+   boundary MIME se fija también con `secrets` — `email.utils.make_msgid` y
+   `email.generator._make_boundary` usan el estado global de `random`, observable desde los
+   correos recibidos (con 1 worker, web + scheduler comparten estado). No sustituirlos por
+   `make_msgid`/`random` ni usar `random` para tokens, claves o identificadores que
+   autentican o autorizan nada.
 
 Antes de mergear cualquier cambio que toque vistas, permisos, serializers o el modelo `User`,
 verifica que estos 8 invariantes siguen en pie.
