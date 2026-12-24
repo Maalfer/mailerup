@@ -97,6 +97,16 @@ REST_FRAMEWORK = {
         "apps.accounts.authentication.CookieJWTAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES": ("rest_framework.permissions.IsAuthenticated",),
+    # JSON solo con charset UTF-8 (o ausente): DRF 3.17.1 decodificaba el cuerpo
+    # con el códec que nombrara el cliente (charset=bz2_codec = bomba de
+    # descompresión, CWE-409). DRF >=3.18.2 ya lo corrige (pin en requirements)
+    # y este parser es defensa en profundidad. Se conservan form/multipart para
+    # las subidas (recursos, CSV).
+    "DEFAULT_PARSER_CLASSES": [
+        "mailerup.parsers.SafeJSONParser",
+        "rest_framework.parsers.FormParser",
+        "rest_framework.parsers.MultiPartParser",
+    ],
     "DEFAULT_FILTER_BACKENDS": ["django_filters.rest_framework.DjangoFilterBackend"],
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 25,
