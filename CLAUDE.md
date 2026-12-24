@@ -143,7 +143,10 @@ API-keys y db-export son `IsAdminUser`). Las credenciales SMTP y los campos
    `ApiKeyAuthentication` a una vista nueva, ten en cuenta que la clave tendrá ese mismo
    alcance — no lo hagas en vistas que expongan/modifiquen credenciales de proveedor,
    gestión de usuarios o cualquier dato fuera de "suscriptores + campañas" sin decidirlo
-   explícitamente (y documentarlo aquí).
+   explícitamente (y documentarlo aquí). Cada clave lleva `created_by` (el administrador que
+   la crea, visible en Ajustes): su borrado (CASCADE), desactivación o descenso a no-admin
+   revoca la clave en `ApiKeyAuthentication` (claves sin creador se rechazan fail-closed) —
+   no reintroducir claves huérfanas ni quitar ese check.
 10. **Valores con función de seguridad se generan con CSPRNG (`secrets`/`os.urandom`), nunca
    con `random`** (MT19937, predecible). Ejemplo crítico: el `Message-ID` que
    `SMTPSender` genera con `secrets.randbits(64)` es la credencial de correlación de los

@@ -22,6 +22,12 @@ class CampaignSerializer(serializers.ModelSerializer):
     subscriber_list = serializers.PrimaryKeyRelatedField(
         required=False, allow_null=True, queryset=SubscriberList.objects.none(),
     )
+    # Tope del cuerpo HTML (TextField sin límite en el modelo): el cuerpo lo
+    # edita cualquier usuario de la cuenta compartida y html_to_text corre por
+    # cada destinatario en el único proceso de la instancia. 512 KB es ~10x el
+    # mayor email razonable; sin techo, cuerpos enormes amplifican CPU en cada
+    # envío (ver html_to_text en apps/integrations/email_sender.py).
+    html_content = serializers.CharField(max_length=524288)
 
     class Meta:
         model = Campaign

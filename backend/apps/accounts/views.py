@@ -336,9 +336,12 @@ class ApiKeyListCreateView(generics.ListCreateAPIView):
 
     def create(self, request, *args, **kwargs):
         # Keys belong to the shared admin owner (data ownership stays via get_admin_user()).
+        # created_by = el administrador que la crea: es lo que permite revocar
+        # sus claves al darle de baja (CASCADE) o quitarle el rol (checks en
+        # ApiKeyAuthentication), sin tocar las de la integración del superusuario.
         owner = get_admin_user() or request.user
         name = (request.data.get("name") or "").strip()[:100]
-        key, raw = ApiKey.generate(user=owner, name=name)
+        key, raw = ApiKey.generate(user=owner, name=name, created_by=request.user)
         data = ApiKeySerializer(key).data
         data["key"] = raw  # shown ONCE; never retrievable again
         return Response(data, status=status.HTTP_201_CREATED)

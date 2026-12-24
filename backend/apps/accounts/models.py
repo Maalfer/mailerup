@@ -114,6 +114,20 @@ class ApiKey(models.Model):
     name = models.CharField(max_length=100, blank=True)      # etiqueta humana, p.ej. "Landing page"
     prefix = models.CharField(max_length=12, db_index=True)  # primeros caracteres del key, solo para mostrar
     hashed_key = models.CharField(max_length=64, unique=True)  # sha256 hex del key completo
+    # Quién creó la clave (offboarding, completa a e2e25e8): las claves siempre
+    # pertenecen al admin compartido (user=get_admin_user()), así que al dar de
+    # baja al administrador de producto que las creó, el check de
+    # key.user.is_active NO las revoca — el dueño (el superusuario) sigue
+    # activo y la clave seguía autenticando con control total de campañas.
+    # created_by une la clave con su creador real: su borrado (CASCADE),
+    # desactivación o descenso a no-admin corta la clave (checks en
+    # ApiKeyAuthentication). NULL solo en claves anteriores a la migración
+    # (backfill en la propia migración al primer admin; ApiKeyAuthentication
+    # rechaza NULL si apareciera alguna: fail-closed).
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.CASCADE, related_name="api_keys_created",
+    )
     is_active = models.BooleanField(default=True)            # revocar = poner False
     created_at = models.DateTimeField(auto_now_add=True)
     last_used_at = models.DateTimeField(null=True, blank=True)
@@ -125,14 +139,17 @@ class ApiKey(models.Model):
         return f"{self.name or 'API key'} ({self.prefix}…)"
 
     @classmethod
-    def generate(cls, user, name=""):
+    def generate(cls, user, name="", created_by=None):
         """Create an ApiKey and return (instance, raw_key). raw_key is only
-        available here — it is never recoverable afterwards."""
+        available here — it is never recoverable afterwards. created_by es el
+        administrador que la crea (offboarding: su baja/descenso revoca la
+        clave aunque el dueño de los datos siga activo)."""
         raw = secrets.token_urlsafe(32)
         instance = cls.objects.create(
             user=user,
             name=name,
             prefix=raw[:8],
             hashed_key=hash_api_key(raw),
+            created_by=created_by,
         )
         return instance, raw

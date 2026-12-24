@@ -179,7 +179,9 @@ class ApiKeyAuthenticationTests(TestCase):
         self.client = APIClient()
 
     def _make_key(self, user, name="test"):
-        key, raw = ApiKey.generate(user=user, name=name)
+        # Las claves se crean vía API con created_by (contrato desde #5244):
+        # sin creador, ApiKeyAuthentication rechaza fail-closed.
+        key, raw = ApiKey.generate(user=user, name=name, created_by=user)
         return key, raw
 
     def test_api_key_rejected_when_owner_inactive(self):
@@ -251,3 +253,79 @@ class EnvFileInjectionTests(TestCase):
         from apps.accounts.env_file import update_env
         with self.assertRaises(ValueError):
             update_env({"SMTP_PASSWORD": "pa'ss"})
+
+
+class OffboardingApiKeyTests(TestCase):
+    """Regresión #5244: la clave de un administrador de producto muere con su
+    cuenta (borrado, desactivación o descenso a no-admin), aunque el dueño de
+    los datos (el superusuario compartido) siga activo — e2e25e8 solo miraba
+    key.user.is_active, que es siempre el superusuario."""
+
+    def setUp(self):
+        self.superuser = User.objects.create_user(
+            email="root@lab.local", username="root", password="x",
+            is_staff=True, is_superuser=True,
+        )
+        self.product_admin = User.objects.create_user(
+            email="pm@lab.local", username="pm", password="x", is_staff=True
+        )
+        self.client = APIClient()
+
+    def _create_key_as(self, user):
+        self.client.force_authenticate(user)
+        r = self.client.post("/api/auth/api-keys/", {"name": "Landing page"}, format="json")
+        self.assertEqual(r.status_code, 201)
+        return r.json()["key"], r.json()["id"]
+
+    def _use_key(self, raw):
+        self.client.force_authenticate(user=None)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {raw}")
+        return self.client.get("/api/campaigns/")
+
+    def test_clave_creada_por_pm_trae_creador_y_funciona(self):
+        raw, key_id = self._create_key_as(self.product_admin)
+        r = self._use_key(raw)
+        self.assertEqual(r.status_code, 200)
+        self.client.force_authenticate(self.superuser)
+        listing = self.client.get("/api/auth/api-keys/").json()
+        results = listing["results"] if isinstance(listing, dict) else listing
+        by_id = {k["id"]: k for k in results}
+        self.assertEqual(by_id[key_id]["created_by_email"], "pm@lab.local")
+
+    def test_borrar_al_creador_revoca_la_clave(self):
+        raw, _ = self._create_key_as(self.product_admin)
+        self.assertEqual(self._use_key(raw).status_code, 200)
+        self.client.force_authenticate(self.superuser)
+        self.assertEqual(
+            self.client.delete(f"/api/auth/users/{self.product_admin.id}/").status_code, 204,
+        )
+        self.assertFalse(ApiKey.objects.filter(created_by=self.product_admin).exists())
+        self.assertEqual(self._use_key(raw).status_code, 401)
+
+    def test_desactivar_al_creador_revoca_la_clave(self):
+        raw, _ = self._create_key_as(self.product_admin)
+        # AdminUserSerializer no expone is_active (contrato del producto):
+        # la desactivación real es ORM/Gestión de usuarios con su propio flujo.
+        self.product_admin.is_active = False
+        self.product_admin.save(update_fields=["is_active"])
+        self.assertEqual(self._use_key(raw).status_code, 401)
+
+    def test_quitar_rol_admin_al_creador_revoca_la_clave(self):
+        raw, _ = self._create_key_as(self.product_admin)
+        self.client.force_authenticate(self.superuser)
+        self.client.patch(
+            f"/api/auth/users/{self.product_admin.id}/",
+            {"is_admin": False}, format="json",
+        )
+        self.assertEqual(self._use_key(raw).status_code, 401)
+
+    def test_clave_del_superusuario_no_se_ve_afectada(self):
+        raw, _ = self._create_key_as(self.superuser)
+        self.assertEqual(self._use_key(raw).status_code, 200)
+
+    def test_clave_sin_creador_rechazada_fail_closed(self):
+        key, raw = ApiKey.generate(user=self.superuser, name="legacy")
+        ApiKey.objects.filter(pk=key.pk).update(created_by=None)
+        key.refresh_from_db()
+        self.assertIsNone(key.created_by)
+        self.assertEqual(self._use_key(raw).status_code, 401)
