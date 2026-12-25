@@ -98,19 +98,19 @@ def process_automation_queue():
             continue
 
         for step in steps:
-            if step.order <= enrollment.last_step_sent:
+            # "Ya enviado" se comprueba por identidad de paso (fila
+            # AutomationSend), no por order: order NO es único (la API lo
+            # permite) y el corto-circuito por last_step_sent saltaba
+            # para siempre el segundo paso de un order duplicado, dejándolo
+            # sin enviar con la secuencia marcada completed. Con orders
+            # únicos el resultado es idéntico; con duplicados, correcto.
+            if AutomationSend.objects.filter(enrollment=enrollment, step=step).exists():
                 continue  # ya enviado
 
             # Calcular si ya es hora de enviarlo
             send_after = enrollment.enrolled_at + timezone.timedelta(hours=step.delay_hours())
             if now < send_after:
                 break  # este y los siguientes aún no toca
-
-            # Verificar que no se haya enviado ya
-            if AutomationSend.objects.filter(enrollment=enrollment, step=step).exists():
-                enrollment.last_step_sent = step.order
-                enrollment.save(update_fields=["last_step_sent"])
-                continue
 
             # Enviar
             subscriber = enrollment.subscriber

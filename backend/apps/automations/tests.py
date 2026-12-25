@@ -128,3 +128,49 @@ class ResubscribeAndUnsubscribeHeaderTests(TestCase):
             process_automation_queue()
         self.assertEqual(len(sent), 1)
         self.assertIn("/u/", sent[0].get("list_unsubscribe_url", ""))
+
+
+class DuplicateOrderStepsTests(TestCase):
+    """Regresión: dos pasos con el mismo order (el campo no es único y la API
+    lo permite) se saltaban mutuamente: el corto-circuito por last_step_sent
+    enviaba solo el primero y la secuencia quedaba marcada completed sin
+    enviar el segundo. 'Ya enviado' debe comprobarse por fila AutomationSend."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(email="admin-dup@example.com", password="x")
+        self.lista = SubscriberList.objects.create(user=self.user, name="Lista")
+        self.sub = Subscriber.objects.create(
+            list=self.lista, email="dup@example.com", status="active",
+        )
+        self.automation = Automation.objects.create(user=self.user, name="Dup", is_active=True)
+        AutomationStep.objects.create(
+            automation=self.automation, order=1, subject="Uno",
+            html_content="uno", delay_amount=0, delay_unit="minutes",
+        )
+        AutomationStep.objects.create(
+            automation=self.automation, order=1, subject="Uno-bis",
+            html_content="uno-bis", delay_amount=0, delay_unit="minutes",
+        )
+        self.enrollment = AutomationEnrollment.objects.create(
+            automation=self.automation, subscriber=self.sub, status="active",
+        )
+        AutomationEnrollment.objects.filter(pk=self.enrollment.pk).update(
+            enrolled_at=timezone.now() - timezone.timedelta(hours=1),
+        )
+        self.enrollment.refresh_from_db()
+
+    def test_ambos_pasos_del_mismo_order_se_envian(self):
+        import tempfile
+
+        from django.test import override_settings
+
+        with tempfile.NamedTemporaryFile(suffix=".json") as state:
+            with override_settings(THROTTLE_STATE_PATH=state.name):
+                process_automation_queue()
+
+        self.assertEqual(
+            AutomationSend.objects.filter(enrollment=self.enrollment).count(), 2,
+            "Con dos pasos del mismo order, ambos deben enviarse",
+        )
+        self.enrollment.refresh_from_db()
+        self.assertEqual(self.enrollment.status, "completed")
