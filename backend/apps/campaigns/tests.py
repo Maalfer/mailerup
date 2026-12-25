@@ -107,3 +107,78 @@ class PruneSendsTests(TestCase):
         out = self._run("--months", "12", "--yes")
         self.assertIn("Nada que podar", out)
         self.assertEqual(CampaignSend.objects.count(), 1)
+
+
+class ThrottleSkipNoHeadOfLineTests(TestCase):
+    """Los omitidos por throttle no deben bloquear la cabeza de la cola.
+
+    Regresión: con el slice [:budget], si el frente de la cola era un bloque
+    de hotmail cortado por el circuito (sin fila CampaignSend, sin consumo de
+    presupuesto), el mismo bloque se omitía tick tras tick y los gmail que
+    iban detrás no salían nunca (head-of-line blocking). La ventana de
+    candidatos debe sobredimensionarse para saltar el bloque.
+    """
+
+    def test_omitidos_throttle_no_bloquean_la_cola(self):
+        import tempfile
+        from unittest.mock import patch
+
+        from django.contrib.auth import get_user_model
+        from django.test import override_settings
+
+        from apps.campaigns.models import Campaign, CampaignSend
+        from apps.campaigns.tasks import process_sending_campaigns
+        from apps.subscribers.models import Subscriber, SubscriberList
+
+        User = get_user_model()
+        admin = User.objects.create_user(username="admin", email="a@test.es", is_staff=True)
+        lista = SubscriberList.objects.create(name="test", user=admin)
+        # Bloque de Microsoft delante de la cola (el orden es subscribed_at).
+        for i in range(15):
+            Subscriber.objects.create(list=lista, email=f"bloque{i}@hotmail.com")
+        Subscriber.objects.create(list=lista, email="ok0@gmail.com")
+        Subscriber.objects.create(list=lista, email="ok1@gmail.com")
+        Subscriber.objects.create(list=lista, email="ok2@gmail.com")
+        Subscriber.objects.create(list=lista, email="ok3@gmail.com")
+        campaign = Campaign.objects.create(
+            user=admin,
+            name="test",
+            subject="test",
+            html_content="<p>hola</p>",
+            status="sending",
+            subscriber_list=lista,
+        )
+
+        def fake_admission(email):
+            if email.endswith("hotmail.com"):
+                return False, "microsoft en cooldown", False
+            return True, None, False
+
+        class FakeSender:
+            def send(self, **kwargs):
+                return "msg-ok"
+
+        with tempfile.NamedTemporaryFile(suffix=".json") as state:
+            with (
+                override_settings(THROTTLE_STATE_PATH=state.name),
+                patch(
+                    "apps.integrations.throttle.admission",
+                    side_effect=fake_admission,
+                ),
+                patch(
+                    "apps.integrations.email_sender.get_sender",
+                    return_value=FakeSender(),
+                ),
+            ):
+                sent = process_sending_campaigns(budget=3)
+
+        # El presupuesto se consume con entregas reales, no con omitidos.
+        self.assertEqual(sent, 3)
+        enviados = list(
+            CampaignSend.objects.filter(campaign=campaign).values_list(
+                "subscriber__email", flat=True
+            )
+        )
+        self.assertEqual(len(enviados), 3)
+        # Y las entregas saltaron el bloque de hotmail: son gmail.
+        self.assertTrue(all(e.endswith("gmail.com") for e in enviados))

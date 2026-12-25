@@ -216,13 +216,26 @@ def process_sending_campaigns(budget):
     for campaign in Campaign.objects.filter(status="sending").order_by("created_at"):
         if remaining <= 0:
             break
-        batch = list(_pending_subscribers(campaign)[:remaining])
-        if not batch:
+        # Ventana de candidatos más amplia que el presupuesto. Los omitidos
+        # por throttle no consumen presupuesto NI crean fila CampaignSend,
+        # así que con el slice [:remaining] la cabeza de la cola devuelta
+        # era SIEMPRE la misma: si esa cabeza era de un proveedor cortado
+        # (p.ej. 13 hotmail seguidos al frente con Microsoft en cooldown),
+        # el tick se saltaba el mismo bloque una y otra vez y la campaña no
+        # avanzaba ni un envío aunque tuviera miles de gmail detrás
+        # (head-of-line blocking). La ventana sobredimensionada salta el
+        # bloque; el presupuesto lo consumen solo las entregas reales. El
+        # techo acota el coste de admission() por tick incluso con tasas
+        # altas o bloques de proveedor muy grandes.
+        window = list(
+            _pending_subscribers(campaign)[: min(remaining * 50 + 50, 2000)]
+        )
+        if not window:
             _finalize(campaign)
             continue
         sender = get_sender(campaign.user)
         skipped = 0
-        for subscriber in batch:
+        for subscriber in window:
             if remaining <= 0:
                 break
             # Circuito de seguridad SMTP: si el proveedor de este destinatario
