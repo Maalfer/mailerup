@@ -2,7 +2,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from apps.accounts.models import User
-from apps.analytics.views import UnsubscribeView, make_unsubscribe_token
+from apps.analytics.views import UnsubscribeView
 from apps.subscribers.models import Subscriber, SubscriberList
 from .models import Automation, AutomationEnrollment, AutomationSend, AutomationStep
 from .tasks import process_automation_queue
@@ -43,7 +43,6 @@ class UnsubscribeStopsAutomationTests(TestCase):
         self.enrollment.save(update_fields=["last_step_sent"])
 
     def test_unsubscribe_cancels_the_enrollment(self):
-        token = make_unsubscribe_token(self.subscriber.id)
         UnsubscribeView._apply_unsubscribe({"s": str(self.subscriber.id)})
 
         self.subscriber.refresh_from_db()

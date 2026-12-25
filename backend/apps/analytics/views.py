@@ -2,7 +2,7 @@ import base64
 import logging
 from django.core import signing
 from django.db.models import Count
-from django.http import HttpResponse, HttpResponseRedirect
+from django.http import HttpResponse
 from django.shortcuts import redirect
 from django.utils.html import escape
 from rest_framework.decorators import api_view, permission_classes

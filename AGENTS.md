@@ -11,7 +11,7 @@ App web autoalojada de newsletter: suscriptores, editor WYSIWYG, envío SMTP/API
 - Backend: Django 6 + DRF + **PostgreSQL** + JWT (cookies HttpOnly), scheduler in-process (sin Redis).
 - Frontend: React 19 + Vite + Tailwind + Tiptap.
 - Envío: solo SMTP (preset por proveedor). Sin integraciones por API (Brevo/SendGrid eliminadas a propósito).
-- **Despliegue: NATIVO** (PostgreSQL + systemd/uvicorn + nginx del host). Desde **2026-06-15** ya **no** se usa Docker: `docker-compose.yml`, `DOCKER.md` y los `Dockerfile` quedan como **legado/referencia** (no describen el despliegue actual). Ver `deploy/README.md`.
+- **Despliegue: NATIVO** (PostgreSQL + systemd/uvicorn + nginx del host). Sin Docker desde **2026-06-15**: los ficheros Docker (`docker-compose.yml`, `DOCKER.md`, `Dockerfile` x2, `.dockerignore` x2, `.env.example` de raíz) se **eliminaron** en la limpieza de 2026-12-25 (recuperables del historial git). Ver `deploy/README.md`.
 
 ## Despliegue y actualización (clave)
 
@@ -30,7 +30,7 @@ rsync -az --delete frontend/dist/ usuario@vps:/var/www/mailerup/dist/
 - El código se despliega **desde GitHub**: `update.sh` hace `git pull --ff-only origin <rama>`. **Todo cambio debe commitearse y pushearse a `origin/main`** o no llegará a la VPS.
 - **`backend/.env`** (gitignored, uno por VPS): secretos Django + `DATABASE_URL=postgres://…@127.0.0.1:5432/mailerup` + `SMTP_*` (Postfix del host, `SMTP_HOST=127.0.0.1`) + `ALLOWED_HOSTS`, `PUBLIC_BASE_URL`, `CSRF_TRUSTED_ORIGINS`. Variables nuevas → default en `settings/base.py` + documentar en `backend/.env.example`.
 - Las **credenciales SMTP viven en `.env`** (no en la BD): se escriben con `update_env()` (allowlist `SMTP_*`, rechaza `\n`/`\r`) y se leen con `smtp_config_from_env()`.
-- El `.env` de la raíz (POSTGRES_*, NGINX_HOST_PORT) es **legado de Docker**; en nativo no se usa.
+- El `.env` de la raíz era **legado de Docker**: eliminado en la limpieza de 2026-12-25 (copia en `/root/mailerup-legacy-docker-env.txt` en la VPS). En nativo solo se usa `backend/.env`.
 - Desarrollo local: `cd backend && python manage.py runserver` (settings `development`, SQLite).
 
 ## Mapa de apps Django
@@ -88,4 +88,3 @@ Los 8 invariantes están en `CLAUDE.md`. En resumen:
 - `deploy/README.md` — **despliegue NATIVO actual** (systemd + nginx del host + Postgres nativo).
 - `CLAUDE.md` — contexto operativo extenso para asistentes IA (incluye los 8 invariantes de seguridad).
 - `README.md` — público (capturas, funcionalidades).
-- `DOCKER.md` / `docker-compose.yml` / `*/Dockerfile` — **legado** (despliegue anterior con Docker; no vigente).

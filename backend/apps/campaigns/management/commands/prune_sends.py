@@ -31,7 +31,7 @@ class Command(BaseCommand):
                             help="Ejecutar el borrado de verdad (sin esto, dry-run).")
 
     def handle(self, *args, **options):
-        from apps.campaigns.models import Campaign, CampaignSend
+        from apps.campaigns.models import CampaignSend
 
         months = options["months"]
         batch_size = options["batch"]

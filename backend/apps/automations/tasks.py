@@ -4,7 +4,7 @@ from django.utils import timezone
 
 from apps.forms.models import SubscriptionForm
 from apps.subscribers.models import Subscriber
-from .models import Automation, AutomationEnrollment, AutomationStep, AutomationSend
+from .models import AutomationEnrollment, AutomationSend
 
 logger = logging.getLogger(__name__)
 

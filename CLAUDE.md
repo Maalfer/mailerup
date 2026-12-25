@@ -6,7 +6,7 @@ Guía operativa para asistentes IA (Claude Code y similares) que trabajen en est
 
 MailerUp es una plataforma autoalojada de newsletter (estilo MailerLite) escrita en **Django 6 + DRF** (backend) y **React 19 + Vite + Tailwind + Tiptap** (frontend). Usa un scheduler in-process (sin Redis ni Celery worker). Pensada para una VPS modesta con SMTP del hosting (Raiola, Gmail, IONOS…) o Postfix local.
 
-> **Despliegue NATIVO (sin Docker) desde 2026-06-15.** El proyecto se ejecutaba antes con Docker Compose; se migró a un despliegue nativo sobre la VPS. Los ficheros `docker-compose.yml`, `DOCKER.md`, `backend/Dockerfile` y `nginx/Dockerfile` quedan como **legado/referencia** y **no** describen el despliegue actual.
+> **Despliegue NATIVO (sin Docker) desde 2026-06-15.** El proyecto se ejecutaba antes con Docker Compose; se migró a un despliegue nativo sobre la VPS. Los ficheros Docker se **eliminaron** en la limpieza de 2026-12-25 (recuperables del historial git si hiciera falta consultarlos).
 
 ## Arquitectura de despliegue actual (producción: `newsletter.example.com`)
 

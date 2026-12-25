@@ -60,7 +60,7 @@ Vista de la secuencia completa con todos los pasos ordenados, el delay de cada u
 - **Frontend**: React 19 + Vite + Tailwind CSS + Tiptap (editor WYSIWYG)
 - **Envío**: solo SMTP (genérico o ~15 presets preconfigurados); MailerUp no se conecta a proveedores de email por API
 - **Programación**: hilo de scheduler in-process (sin Celery worker ni Redis necesarios)
-- **Despliegue**: Docker Compose (web + nginx + Postgres)
+- **Despliegue**: NATIVO (systemd + uvicorn + nginx del host + PostgreSQL; sin Docker desde 2026-06-15)
 
 ## Funcionalidades
 
@@ -83,34 +83,28 @@ Vista de la secuencia completa con todos los pasos ordenados, el delay de cada u
   La clave se muestra una sola vez al crearla y solo se guarda su hash; equivale en permisos a la cuenta admin, así que trátala como una contraseña
 - Backup de DB descargable (admin-only)
 
-## Despliegue con Docker
+## Despliegue (nativo)
 
-Todo corre con **Docker Compose**: tres servicios — `web` (Django + uvicorn ASGI), `nginx` (compila y sirve el frontend + proxy a la API) y `db` (PostgreSQL, datos en el volumen `pgdata` que **persiste entre actualizaciones**). Las migraciones y los estáticos se aplican **solos** al arrancar el contenedor `web`.
-
-### Primera instalación en una VPS
+El despliegue es **NATIVO** en la VPS: PostgreSQL nativo, backend como servicio `systemd` (`mailerup.service`, uvicorn ASGI en `127.0.0.1:8100`) y nginx del host, que sirve el SPA (`/var/www/mailerup/dist`) y hace proxy a uvicorn. Sin Docker desde 2026-06-15. Guía completa: [`deploy/README.md`](deploy/README.md).
 
 ```bash
-# 1. Docker + plugin compose
-curl -fsSL https://get.docker.com | sh
-
-# 2. Clonar el repo
+# Backend
 git clone https://github.com/Maalfer/mailerup.git /opt/mailerup
-cd /opt/mailerup
+cd /opt/mailerup/backend
+python3 -m venv venv && venv/bin/pip install -r requirements.txt
+cp .env.example .env   # SECRET_KEY, ALLOWED_HOSTS, PUBLIC_BASE_URL, SMTP…
+venv/bin/python manage.py migrate && venv/bin/python manage.py collectstatic --no-input
+systemctl enable --now mailerup   # unidad de referencia en deploy/mailerup.service
 
-# 3. Crear los dos ficheros de entorno (NO se versionan)
-cp backend/.env.example backend/.env   # SECRET_KEY, ALLOWED_HOSTS, PUBLIC_BASE_URL, SMTP…
-cp .env.example .env                    # POSTGRES_PASSWORD y DATABASE_URL (misma contraseña)
+# Primer admin
+DJANGO_SETTINGS_MODULE=mailerup.settings.production venv/bin/python manage.py createsuperuser
 
-# 4. Levantar
-docker compose up -d --build
-
-# 5. Crear el primer admin
-docker compose exec web python manage.py createsuperuser
+# Frontend: COMPILA EN LOCAL y sube el dist (en la VPS, 1 GB RAM → OOM)
+cd frontend && npm ci && npm run build
+rsync -az --delete frontend/dist/ usuario@vps:/var/www/mailerup/dist/
 ```
 
-La app queda escuchando en `127.0.0.1:${NGINX_HOST_PORT}` (por defecto **8110**). Pon delante tu **nginx/Cloudflare con TLS** haciendo `proxy_pass` a ese puerto.
-
-> ⚠️ **Rate-limit y `NUM_PROXIES`**: el throttle de login/alta identifica al cliente con el tramo N-ésimo (desde el final) de `X-Forwarded-For`. En esta cadena hay DOS nginx delante de Django: deja `NUM_PROXIES=2` en `backend/.env` (3 si además hay Cloudflare delante). Si lo dejas en 1, la clave del throttle sería la IP del nginx intermedio y todos los clientes compartirían cubo — un atacante podría bloquear el login de terceros. Más detalle en `backend/.env.example` y `deploy/README.md`.
+> ⚠️ **Rate-limit y `NUM_PROXIES`**: el throttle de login/alta identifica al cliente con el tramo N-ésimo (desde el final) de `X-Forwarded-For`. Con Cloudflare delante, el nginx del host restaura la IP real del visitante (`set_real_ip_from` + `real_ip_header CF-Connecting-IP`, ver `deploy/newsletter.example.com`) y `NUM_PROXIES=1` es correcto. Si algún día quitas esa restauración de IP, revisa este valor: sin ella la clave del throttle sería la IP de salida de Cloudflare y todos los visitantes compartirían cubo — un atacante podría bloquear el login de terceros. Más detalle en `backend/.env.example` y `deploy/README.md`.
 
 ## Actualizar
 
@@ -119,32 +113,21 @@ cd /opt/mailerup
 bash update.sh
 ```
 
-`update.sh` hace, en orden: **backup** de la BD (`pg_dump`) → `git reset --hard origin/<rama>` → `docker compose up -d --build` (las migraciones y el `collectstatic` corren solos en el arranque) → **health check** → limpieza de imágenes. Si no hay commits nuevos y los contenedores ya corren, no hace nada (**apto para cron**).
+`update.sh` hace, en orden: **backup** de la BD (`pg_dump`) → `git pull --ff-only origin <rama>` → `pip install` → `migrate` → `collectstatic` → reinicio del servicio `mailerup`. La BD no se toca (Postgres nativo persiste). Opciones: `--branch NAME`, `--no-backup`, `--no-git`, `--no-pip`.
 
-Opciones: `--force` (reconstruir aunque no haya cambios), `--no-git`, `--no-build`, `--no-backup`, `--branch NAME`.
+> ⚠️ **Importante**: `update.sh` sincroniza con `origin`. Sube **siempre** tus cambios a GitHub **antes** de actualizar. No edites código directamente en la VPS sin commitear y pushear: la próxima ejecución lo revertiría.
 
-> ⚠️ **Importante**: `update.sh` hace `git reset --hard origin/<rama>`. Sube **siempre** tus cambios a GitHub **antes** de actualizar. No edites código directamente en la VPS sin commitear y pushear: la próxima ejecución lo revertiría.
-
-### Actualización automática (opcional)
-
-Para que cada push se despliegue solo, añade un cron que ejecute el script cada pocos minutos (no reconstruye si no hay nada nuevo):
-
-```cron
-*/5 * * * * cd /opt/mailerup && ./update.sh >> /var/log/mailerup-update.log 2>&1
-```
+El **frontend no se recompila en la VPS** (1 GB de RAM: el build de Vite agota la memoria y cuelga la VPS). Compílalo en tu máquina y sube el `dist/` con rsync (ver arriba).
 
 ### Restaurar un backup
 
 ```bash
-cat backups/db_AAAAMMDD_HHMMSS.sql | docker compose exec -T db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+sudo -u postgres pg_restore -d mailerup --clean --if-exists /opt/mailerup/backups/mailerup_AAAAMMDD_HHMMSS.dump
 ```
 
 ## Variables de entorno
 
-- **`backend/.env`** — secretos de Django: `SECRET_KEY`, `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS`, `CORS_ALLOWED_ORIGINS`, `PUBLIC_BASE_URL` (URL pública para los enlaces de los emails) y la config SMTP. Ver `backend/.env.example`.
-- **`.env`** (raíz) — Postgres y red: `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `DATABASE_URL` (apunta al servicio `db`) y `NGINX_HOST_PORT`. Ver `.env.example`.
-
-Ambos ficheros están en `.gitignore` y **no se suben** al repo.
+- **`backend/.env`** — secretos de Django: `SECRET_KEY`, `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS`, `CORS_ALLOWED_ORIGINS`, `PUBLIC_BASE_URL` (URL pública para los enlaces de los emails) y la config SMTP. Ver `backend/.env.example`. Está en `.gitignore` y **no se sube** al repo.
 
 ## Licencia
 

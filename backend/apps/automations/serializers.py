@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Automation, AutomationStep, AutomationEnrollment
+from .models import Automation, AutomationStep
 
 
 class AutomationStepSerializer(serializers.ModelSerializer):

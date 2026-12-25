@@ -6,7 +6,7 @@ from django.conf import settings
 from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils.html import escape
-from rest_framework import viewsets, status
+from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -443,7 +443,6 @@ class VerifySubscriptionView(APIView):
             email=email,
             defaults={"first_name": first_name, "last_name": last_name, "status": "active"},
         )
-        reactivated = False
         if not created and subscriber.status != "active":
             # Un enlace de confirmación solo reactiva si se emitió DESPUÉS del
             # opt-out (formulario nuevo del interesado). Un token anterior a la

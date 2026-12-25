@@ -202,7 +202,7 @@ class GlobalUnsubscribeTests(TestCase):
 
     def test_unsubscribe_cancels_automations_for_all_rows(self):
         automation = Automation.objects.create(user=self.user, name="Seq", is_active=True)
-        step = AutomationStep.objects.create(
+        AutomationStep.objects.create(
             automation=automation, order=1, subject="s", html_content="<p>h</p>",
             delay_amount=0, delay_unit="minutes",
         )

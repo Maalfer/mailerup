@@ -55,11 +55,6 @@ htmlcov/
 Thumbs.db
 backups/
 
-# Docker root env (Postgres creds)
-/.env
-/.env.*
-!/.env.example
-
 # --- Secretos / credenciales (defensa en profundidad) ---
 .env
 .env.*
