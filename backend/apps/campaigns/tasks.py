@@ -208,7 +208,7 @@ def process_sending_campaigns(budget):
     # cadena y deja de quemar la cola con errores).
     paused, pause_reason = throttle.local_paused()
     if paused:
-        log.warning("Envío de campañas pausado: %s", pause_reason)
+        logger.warning("Envío de campañas pausado: %s", pause_reason)
         return 0
 
     remaining = budget
@@ -245,7 +245,7 @@ def process_sending_campaigns(budget):
                 sent_count += 1
             remaining -= 1
         if skipped:
-            log.info(
+            logger.info(
                 "Campaña %s: %s destinatario(s) omitidos por throttle (pendientes, sin consumir presupuesto)",
                 campaign.id, skipped,
             )
